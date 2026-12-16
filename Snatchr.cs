@@ -1,0 +1,1691 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        using (var instance = new System.Threading.Mutex(false, @"Local\Snatchr.Tray"))
+        {
+            if (!instance.WaitOne(0)) return;
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new SnatchrWindow(args.Contains("--tray")));
+            }
+            finally { instance.ReleaseMutex(); }
+        }
+    }
+}
+
+internal sealed class SnatchrWindow : Form
+{
+    private static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
+    private static readonly string Tools = Path.Combine(Root, "tools");
+    private static readonly string Settings = Path.Combine(Root, "settings.txt");
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    private readonly TextBox url = new TextBox { Dock = DockStyle.Fill };
+    private readonly TextBox folder = new TextBox { Dock = DockStyle.Fill };
+    private readonly FlowLayoutPanel quality = new FlowLayoutPanel
+    {
+        Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true,
+        AccessibleName = "Download format and resolution"
+    };
+    private Choice selectedChoice;
+    private readonly Label sizeEstimate = new Label
+    {
+        Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleRight,
+        ForeColor = Color.FromArgb(73, 88, 108)
+    };
+    private readonly Label queueHeading = FieldLabel("Queue");
+    private readonly Button startSelected = new SoftButton { Symbol = ButtonSymbol.Download, HoverInk = Color.FromArgb(18, 108, 61), AccessibleName = "Download selected", Size = new Size(34, 32), Visible = false };
+    private readonly Button removeSelected = new SoftButton { Symbol = ButtonSymbol.Remove, HoverInk = Color.FromArgb(171, 36, 47), AccessibleName = "Remove selected", Size = new Size(34, 32), Visible = false };
+    private readonly Button cancelDownload = new SoftButton { Symbol = ButtonSymbol.Stop, AccessibleName = "Cancel download", Size = new Size(34, 32), Visible = false };
+    private readonly Button openFolder = new SoftButton { Symbol = ButtonSymbol.Folder, AccessibleName = "Open download folder", Size = new Size(34, 32), Visible = false };
+    private Download activeDownload;
+    private System.Threading.CancellationTokenSource activeCancellation;
+    private readonly Label downloadsHeading = FieldLabel("Downloads");
+    private readonly Button download = new SoftButton { Text = "Download", Symbol = ButtonSymbol.Download, AutoSize = true, Enabled = false };
+    private readonly Label source = new Label { Dock = DockStyle.Fill, AutoEllipsis = true };
+    private readonly PictureBox thumbnail = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom };
+    private readonly Button downloadAll = new SoftButton { Text = "Download All", Symbol = ButtonSymbol.Download, AutoSize = true, Enabled = false };
+    private readonly System.Windows.Forms.Timer detectDelay = new System.Windows.Forms.Timer { Interval = 350 };
+    private readonly LinkLabel retry = new LinkLabel { Text = "Retry", AutoSize = true, Visible = false };
+    private readonly ToolTip details = new ToolTip();
+    private System.Threading.CancellationTokenSource detection;
+    private readonly Button add = new SoftButton { Text = "Add to Queue", Symbol = ButtonSymbol.Add, AutoSize = true, Enabled = false };
+    private readonly CheckBox startup = new CheckBox { Text = "Start with Windows", AutoSize = true };
+    private readonly Label status = new Label
+    {
+        Dock = DockStyle.Fill, AutoEllipsis = true, Height = 36, TextAlign = ContentAlignment.MiddleLeft
+    };
+    private readonly ListView list = CreateJobList();
+    private readonly ListView downloads = CreateJobList();
+    private readonly Queue<Download> pending = new Queue<Download>();
+    private readonly Queue<Download> scheduled = new Queue<Download>();
+    private readonly Queue<Download> next = new Queue<Download>();
+    private string savedFolder;
+    private readonly NotifyIcon tray;
+    private readonly Icon appIcon;
+    private readonly Icon trayIcon;
+    private readonly bool startHidden;
+    private bool firstShow = true;
+    private bool quitting;
+    private bool downloading;
+    private Media media;
+    private readonly TextBox profile = new TextBox { Dock = DockStyle.Fill, AccessibleName = "Profile URL" };
+    private readonly Label scanStatus = new Label { Text = "YouTube · TikTok · Instagram Reels · Facebook Reels", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly LinkLabel scanDetails = new LinkLabel { Text = "Details", AutoSize = true, Anchor = AnchorStyles.Right, Visible = false };
+    private string scanError;
+    private readonly Label selectionCount = FieldLabel("0 selected");
+    private readonly ListView uploads = new ListView
+    {
+        Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true,
+        BorderStyle = BorderStyle.None, ShowItemToolTips = true, HideSelection = false
+    };
+    private readonly CheckBox selectUploads = new CheckBox { Text = "Select all", AutoSize = true };
+    private const int UploadPageSize = 100;
+    private readonly List<ListViewItem> uploadRows = new List<ListViewItem>();
+    private readonly HashSet<ListViewItem> checkedUploads = new HashSet<ListViewItem>();
+    private readonly Button previousUploads = new Button { Text = "Previous", AutoSize = true };
+    private readonly Button nextUploads = new Button { Text = "Next", AutoSize = true };
+    private readonly Label uploadPageLabel = new Label { AutoSize = true, Margin = new Padding(8, 6, 8, 0) };
+    private int uploadPage;
+    private readonly ComboBox uploadFormat = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 168, AccessibleName = "Preferred format" };
+    private readonly Button scanUploads = new SoftButton { Text = "Scan uploads", AutoSize = true };
+    private readonly Button queueUploads = new SoftButton { Text = "Add to Queue", AutoSize = true, Enabled = false };
+    private readonly Button downloadUploads = new SoftButton { Text = "Download Selected", AutoSize = true, Enabled = false };
+    private System.Threading.CancellationTokenSource uploadScan;
+    private bool updatingUploadChecks;
+
+    public SnatchrWindow(bool startHidden)
+    {
+        this.startHidden = startHidden;
+        Text = "Snatchr";
+        appIcon = LoadIcon(new Size(32, 32));
+        trayIcon = LoadIcon(SystemInformation.SmallIconSize);
+        Icon = appIcon;
+        Font = new Font("Segoe UI", 10);
+        BackColor = Color.FromArgb(245, 247, 251);
+        ForeColor = Color.FromArgb(20, 32, 54);
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+        MinimizeBox = true;
+        ClientSize = new Size(800, 590);
+        StartPosition = FormStartPosition.CenterScreen;
+        AutoScaleMode = AutoScaleMode.Dpi;
+
+        StyleButton(add, Color.FromArgb(230, 236, 246), ForeColor);
+        StyleButton(download, Color.FromArgb(0, 97, 175), Color.White);
+        StyleButton(downloadAll, Color.FromArgb(0, 97, 175), Color.White);
+        downloadAll.MinimumSize = new Size(0, 36);
+        var browse = new SoftButton { Text = "Browse…", AutoSize = true };
+        foreach (var action in new[] { startSelected, removeSelected, cancelDownload, openFolder })
+            StyleButton(action, Color.FromArgb(232, 238, 246), Color.FromArgb(33, 54, 80));
+        details.SetToolTip(cancelDownload, "Cancel download");
+        details.SetToolTip(openFolder, "Open download folder");
+        details.SetToolTip(startSelected, "Download selected");
+        details.SetToolTip(removeSelected, "Remove selected (Delete)");
+        StyleButton(browse, Color.FromArgb(230, 236, 246), ForeColor);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 4, 22, 14), ColumnCount = 2, RowCount = 5 };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int row = 0; row < 5; row++)
+            layout.RowStyles.Add(new RowStyle(row == 3 ? SizeType.Percent : SizeType.AutoSize, row == 3 ? 100 : 0));
+
+        Bitmap headerImage;
+        using (var stream = typeof(SnatchrWindow).Assembly.GetManifestResourceStream("Snatchr.png"))
+        using (var image = Image.FromStream(stream))
+            headerImage = new Bitmap(image);
+        url.AccessibleName = "Media link";
+        url.HandleCreated += delegate { SetCueBanner(url.Handle, 0x1501, new IntPtr(1), "Paste a media link"); };
+        AddWide(layout, WrapTextBox(url), 0);
+        var preview = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, Height = 70, BackColor = Color.White, CellBorderStyle = TableLayoutPanelCellBorderStyle.None,
+            Padding = new Padding(9, 5, 9, 5), Margin = new Padding(3, 8, 3, 4), ColumnCount = 3, RowCount = 3
+        };
+        preview.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
+        preview.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        preview.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        preview.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
+        preview.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
+        preview.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        thumbnail.BackColor = Color.FromArgb(237, 241, 247);
+        RoundControl(thumbnail, 6);
+        preview.Controls.Add(thumbnail, 0, 0);
+        preview.SetRowSpan(thumbnail, 3);
+        status.Font = new Font(Font.FontFamily, 10, FontStyle.Bold);
+        preview.Controls.Add(status, 1, 0);
+        source.ForeColor = Color.FromArgb(73, 88, 108);
+        preview.Controls.Add(source, 1, 1);
+        preview.Controls.Add(sizeEstimate, 1, 2);
+        preview.SetColumnSpan(sizeEstimate, 2);
+        retry.Anchor = AnchorStyles.Left;
+        preview.Controls.Add(retry, 2, 0);
+        var mediaPanel = new TableLayoutPanel { Dock = DockStyle.Fill, Height = 148, ColumnCount = 2, RowCount = 1 };
+        mediaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
+        mediaPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
+        mediaPanel.Controls.Add(new RoundedFrame(preview, 11)
+        {
+            Dock = DockStyle.Fill, Margin = new Padding(0, 6, 8, 3), Padding = new Padding(1)
+        }, 0, 0);
+
+        var mediaActions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        mediaActions.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        mediaActions.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        mediaActions.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+        var qualityLabel = FieldLabel("Quality");
+        qualityLabel.Margin = new Padding(3, 1, 3, 1);
+        mediaActions.Controls.Add(qualityLabel, 0, 0);
+        mediaActions.Controls.Add(quality, 0, 1);
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(3, 0, 3, 3)
+        };
+        download.MinimumSize = add.MinimumSize = new Size(0, 33);
+        actions.Controls.Add(download);
+        actions.Controls.Add(add);
+        mediaActions.Controls.Add(actions, 0, 2);
+        mediaPanel.Controls.Add(mediaActions, 1, 0);
+        AddWide(layout, mediaPanel, 1);
+
+        folder.AccessibleName = "Download folder";
+        var folderFrame = WrapTextBox(folder);
+        folderFrame.Margin = new Padding(3, 5, 3, 3);
+        browse.Margin = new Padding(3, 5, 3, 3);
+        layout.Controls.Add(folderFrame, 0, 2);
+        layout.Controls.Add(browse, 1, 2);
+
+        var lists = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
+        lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        lists.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        lists.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        lists.Controls.Add(CreateListHeader(queueHeading, removeSelected, startSelected), 0, 0);
+        lists.Controls.Add(CreateListHeader(downloadsHeading, cancelDownload, openFolder), 1, 0);
+        downloads.MultiSelect = false;
+        lists.Controls.Add(WrapList(list), 0, 1);
+        lists.Controls.Add(WrapList(downloads), 1, 1);
+        AddWide(layout, lists, 3);
+        var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Height = 47, BackColor = Color.FromArgb(235, 241, 248), ColumnCount = 2 };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        startup.Anchor = AnchorStyles.Left;
+        downloadAll.Anchor = AnchorStyles.Right;
+        footer.Controls.Add(startup, 0, 0);
+        footer.Controls.Add(downloadAll, 1, 0);
+        RoundControl(footer, 9);
+        AddWide(layout, footer, 4);
+        var uploadView = CreateUploadView();
+        var navigation = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 46, Padding = new Padding(22, 5, 0, 0) };
+        var singleMode = new SoftButton { Text = "Single Link", AutoSize = true };
+        var uploadMode = new SoftButton { Text = "Browse Uploads", AutoSize = true };
+        var settings = new SoftButton { Text = "Settings", AutoSize = true };
+        StyleButton(settings, Color.White, ForeColor);
+        settings.Click += delegate { ShowSessionSettings(); };
+        navigation.Controls.Add(new PictureBox
+        {
+            Image = headerImage, Size = new Size(34, 34), SizeMode = PictureBoxSizeMode.Zoom,
+            Margin = new Padding(0, 0, 12, 0), AccessibleName = "Snatchr"
+        });
+        navigation.Controls.AddRange(new Control[] { singleMode, uploadMode, settings });
+        Action<bool> showUploads = show =>
+        {
+            layout.Visible = !show;
+            uploadView.Visible = show;
+            StyleButton(singleMode, show ? Color.White : Color.FromArgb(0, 97, 175), show ? ForeColor : Color.White);
+            StyleButton(uploadMode, show ? Color.FromArgb(0, 97, 175) : Color.White, show ? Color.White : ForeColor);
+        };
+        singleMode.Click += delegate { showUploads(false); };
+        uploadMode.Click += delegate { showUploads(true); };
+        Controls.Add(layout);
+        Controls.Add(uploadView);
+        Controls.Add(navigation);
+        showUploads(false);
+
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Open Snatchr", null, delegate { OpenWindow(); });
+        menu.Items.Add("Settings", null, delegate { OpenWindow(); ShowSessionSettings(); });
+        menu.Items.Add("Exit", null, delegate { ExitApp(); });
+        tray = new NotifyIcon { Icon = trayIcon, Text = "Snatchr", ContextMenuStrip = menu, Visible = true };
+        tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) OpenWindow(); };
+
+        savedFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        var saved = File.Exists(Settings) ? File.ReadAllLines(Settings) : new string[0];
+        startup.Checked = saved.Length < 1 || saved[0] == "true";
+        if (saved.Length >= 2 && !String.IsNullOrWhiteSpace(saved[1])) savedFolder = saved[1];
+        folder.Text = savedFolder;
+        startup.CheckedChanged += delegate { SaveSettings(); RegisterStartup(); };
+        if (!startHidden) RegisterStartup();
+        SetStatus("Paste a link to show its available formats.", false);
+        url.TextChanged += delegate { HandleLinkChange(); };
+        detectDelay.Tick += async delegate
+        {
+            detectDelay.Stop();
+            await InspectAsync();
+        };
+        retry.LinkClicked += async delegate { await InspectAsync(); };
+        add.Click += async delegate { await SubmitAsync(false); };
+        download.Click += async delegate { await SubmitAsync(true); };
+        downloadAll.Click += async delegate { await DownloadAllAsync(); };
+        list.SelectedIndexChanged += delegate { UpdateQueueActions(); };
+        downloads.SelectedIndexChanged += delegate { UpdateDownloadActions(); };
+        cancelDownload.Click += delegate { CancelSelectedDownload(); };
+        openFolder.Click += delegate { OpenSelectedFolder(); };
+        startSelected.Click += async delegate { await ApplySelectionAsync(true); };
+        removeSelected.Click += async delegate { await ApplySelectionAsync(false); };
+        list.KeyDown += async delegate(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Delete || list.SelectedItems.Count == 0) return;
+            e.SuppressKeyPress = true;
+            await ApplySelectionAsync(false);
+        };
+        browse.Click += delegate
+        {
+            using (var picker = new FolderBrowserDialog { SelectedPath = folder.Text })
+                if (picker.ShowDialog(this) == DialogResult.OK) { folder.Text = picker.SelectedPath; CommitFolder(); }
+        };
+        folder.Validated += delegate { CommitFolder(); };
+        folder.KeyDown += delegate(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            CommitFolder();
+        };
+        FormClosing += delegate(object sender, FormClosingEventArgs e)
+        {
+            if (e.CloseReason != CloseReason.UserClosing || quitting) return;
+            e.Cancel = true;
+            CommitFolder();
+            Hide();
+        };
+        FormClosed += delegate
+        {
+            detectDelay.Dispose();
+            if (detection != null) detection.Cancel();
+            ReplaceThumbnail(null);
+            details.Dispose();
+            tray.Dispose();
+            headerImage.Dispose();
+            trayIcon.Dispose();
+            appIcon.Dispose();
+            menu.Dispose();
+        };
+    }
+
+    protected override void SetVisibleCore(bool value)
+    {
+        if (firstShow && value)
+        {
+            firstShow = false;
+            if (startHidden)
+            {
+                if (!IsHandleCreated) CreateHandle();
+                value = false;
+            }
+        }
+        base.SetVisibleCore(value);
+    }
+
+    private static Label FieldLabel(string text)
+    {
+        return new Label { Text = text, AutoSize = true, Margin = new Padding(3, 9, 3, 3) };
+    }
+
+    private static Icon LoadIcon(Size size)
+    {
+        using (var stream = typeof(SnatchrWindow).Assembly.GetManifestResourceStream("Snatchr.ico"))
+        using (var icon = new Icon(stream, size))
+            return (Icon)icon.Clone();
+    }
+
+    private static Control WrapTextBox(TextBox textBox)
+    {
+        textBox.BorderStyle = BorderStyle.None;
+        textBox.Dock = DockStyle.Top;
+        return new RoundedFrame(textBox, 8)
+        {
+            Dock = DockStyle.Fill, Height = 34, Padding = new Padding(10, 7, 10, 5)
+        };
+    }
+
+    private static GraphicsPath RoundedPath(RectangleF bounds, float radius)
+    {
+        var path = new GraphicsPath();
+        float diameter = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+        path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+        path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    private static void RoundControl(Control control, int radius)
+    {
+        Action apply = delegate
+        {
+            if (control.Width < 2 || control.Height < 2) return;
+            using (var shape = RoundedPath(control.ClientRectangle, radius))
+            {
+                var previous = control.Region;
+                control.Region = new Region(shape);
+                if (previous != null) previous.Dispose();
+            }
+        };
+        control.SizeChanged += delegate { apply(); };
+        apply();
+    }
+
+    private sealed class RoundedFrame : Panel
+    {
+        private readonly int radius;
+        public RoundedFrame(Control content, int radius)
+        {
+            this.radius = radius;
+            DoubleBuffered = true;
+            BackColor = Color.White;
+            Controls.Add(content);
+            RoundControl(this, radius);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (Width < 2 || Height < 2) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var edge = RoundedPath(new RectangleF(.5f, .5f, Width - 1, Height - 1), radius))
+            using (var border = new Pen(Color.FromArgb(210, 221, 235)))
+                e.Graphics.DrawPath(border, edge);
+        }
+    }
+
+    private enum ButtonSymbol { None, Download, Add, Remove, Stop, Folder }
+
+    private sealed class SoftButton : Button
+    {
+        public ButtonSymbol Symbol { get; set; }
+        public Color HoverInk { get; set; }
+        private bool hovered;
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovered = false;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var bounds = ClientRectangle;
+            if (bounds.Width < 2 || bounds.Height < 2) return;
+            e.Graphics.Clear(Parent == null ? SystemColors.Control : Parent.BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var background = Enabled ? (hovered ? ControlPaint.Dark(BackColor, 0.07f) : BackColor) : Color.FromArgb(221, 229, 241);
+            using (var shape = RoundedPath(new RectangleF(0, 0, bounds.Width - 1, bounds.Height - 1), 8))
+            using (var fill = new SolidBrush(background))
+                e.Graphics.FillPath(fill, shape);
+
+            var foreground = ForeColor;
+            if (!Enabled) foreground = Color.FromArgb(84, 102, 125);
+            else if (hovered && !HoverInk.IsEmpty) foreground = HoverInk;
+            var textBounds = bounds;
+            if (Symbol != ButtonSymbol.None)
+            {
+                int x = Text.Length == 0 ? bounds.Width / 2 : 15;
+                DrawSymbol(e.Graphics, foreground, x, bounds.Height / 2);
+                if (Text.Length != 0) { textBounds.X += 20; textBounds.Width -= 20; }
+            }
+            TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, foreground,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                (ShowKeyboardCues ? TextFormatFlags.Default : TextFormatFlags.HidePrefix));
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -5, -5));
+        }
+        private void DrawSymbol(Graphics graphics, Color color, int x, int y)
+        {
+            using (var pen = new Pen(color, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                switch (Symbol)
+                {
+                    case ButtonSymbol.Download:
+                        graphics.DrawLine(pen, x, y - 6, x, y + 3);
+                        graphics.DrawLines(pen, new[] { new Point(x - 4, y - 1), new Point(x, y + 3), new Point(x + 4, y - 1) });
+                        graphics.DrawLine(pen, x - 5, y + 6, x + 5, y + 6);
+                        break;
+                    case ButtonSymbol.Add:
+                        graphics.DrawLine(pen, x - 5, y, x + 5, y);
+                        graphics.DrawLine(pen, x, y - 5, x, y + 5);
+                        break;
+                    case ButtonSymbol.Remove:
+                        graphics.DrawLine(pen, x - 6, y - 4, x + 6, y - 4);
+                        graphics.DrawLines(pen, new[] { new Point(x - 2, y - 4), new Point(x - 2, y - 6), new Point(x + 2, y - 6), new Point(x + 2, y - 4) });
+                        graphics.DrawLines(pen, new[] { new Point(x - 5, y - 2), new Point(x - 4, y + 6), new Point(x + 4, y + 6), new Point(x + 5, y - 2) });
+                        graphics.DrawLine(pen, x - 1, y - 1, x - 1, y + 3);
+                        graphics.DrawLine(pen, x + 1, y - 1, x + 1, y + 3);
+                        break;
+                    case ButtonSymbol.Stop:
+                        using (var shape = RoundedPath(new RectangleF(x - 5.5f, y - 5.5f, 11, 11), 2))
+                            graphics.DrawPath(pen, shape);
+                        break;
+                    case ButtonSymbol.Folder:
+                        graphics.DrawPolygon(pen, new[]
+                        {
+                            new Point(x - 7, y + 5), new Point(x - 7, y - 5), new Point(x - 2, y - 5),
+                            new Point(x, y - 3), new Point(x + 7, y - 3), new Point(x + 7, y + 5)
+                        });
+                        graphics.DrawLine(pen, x - 7, y, x + 7, y);
+                        break;
+                }
+            }
+        }
+    }
+
+    private static void StyleButton(Button button, Color background, Color foreground)
+    {
+        button.FlatStyle = FlatStyle.Flat;
+        button.FlatAppearance.BorderSize = 0;
+        button.BackColor = background;
+        button.ForeColor = foreground;
+        var soft = button as SoftButton;
+        int left = soft != null && soft.Symbol != ButtonSymbol.None && button.Text.Length > 0 ? 29 : 9;
+        button.Padding = new Padding(left, 1, 9, 1);
+        RoundControl(button, 8);
+    }
+
+    private void SetStatus(string message, bool showRetry)
+    {
+        status.Text = message;
+        retry.Visible = showRetry;
+        details.SetToolTip(status, message);
+    }
+
+    private static bool TryReadLink(string text, out Uri link)
+    {
+        return Uri.TryCreate(text.Trim(), UriKind.Absolute, out link)
+            && (link.Scheme == "http" || link.Scheme == "https")
+            && !String.IsNullOrEmpty(link.Host);
+    }
+
+    private void HandleLinkChange()
+    {
+        detectDelay.Stop();
+        if (detection != null)
+        {
+            var previous = detection;
+            detection = null;
+            previous.Cancel();
+        }
+        media = null;
+        source.Text = "";
+        sizeEstimate.Text = "";
+        ReplaceThumbnail(null);
+        selectedChoice = null;
+        while (quality.Controls.Count > 0) quality.Controls[0].Dispose();
+        quality.AutoScrollPosition = Point.Empty;
+        add.Enabled = download.Enabled = false;
+
+        Uri link;
+        if (TryReadLink(url.Text, out link))
+        {
+            SetStatus("Detecting formats…", false);
+            detectDelay.Start();
+        }
+        else
+            SetStatus(String.IsNullOrWhiteSpace(url.Text) ? "Paste a link to show its available formats." : "Enter a complete HTTP or HTTPS link.", false);
+    }
+
+    private sealed class QualityButton : RadioButton
+    {
+        private bool hovered;
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovered = false;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width < 2 || Height < 2) return;
+            e.Graphics.Clear(Parent.BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+
+            var selectedBlue = Color.FromArgb(0, 97, 175);
+            var fillColor = Checked ? selectedBlue
+                : hovered ? Color.FromArgb(218, 230, 247) : Color.FromArgb(234, 240, 249);
+            var edgeColor = Checked ? selectedBlue : Color.FromArgb(190, 204, 224);
+            using (var shape = RoundedPath(new RectangleF(.5f, .5f, Width - 1, Height - 1), 8))
+            using (var fill = new SolidBrush(fillColor))
+            using (var edge = new Pen(edgeColor))
+            {
+                e.Graphics.FillPath(fill, shape);
+                e.Graphics.DrawPath(edge, shape);
+            }
+
+            var textColor = Checked ? Color.White : ForeColor;
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, textColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -5, -5), textColor, fillColor);
+        }
+    }
+
+    private void AddQualityButton(Choice choice)
+    {
+        var button = new QualityButton
+        {
+            Appearance = Appearance.Button, AutoSize = true, MinimumSize = new Size(54, 33),
+            Text = choice.ButtonLabel, AccessibleName = choice.ToString(),
+            TextAlign = ContentAlignment.MiddleCenter, FlatStyle = FlatStyle.Flat,
+            Padding = new Padding(5, 0, 5, 0), Margin = new Padding(0, 3, 5, 0)
+        };
+        button.CheckedChanged += delegate
+        {
+            button.Invalidate();
+            if (button.Checked)
+            {
+                selectedChoice = choice;
+                sizeEstimate.Text = FormatEstimate(choice.EstimatedBytes);
+            }
+        };
+        quality.Controls.Add(button);
+    }
+
+    private static void AddWide(TableLayoutPanel layout, Control control, int row)
+    {
+        layout.Controls.Add(control, 0, row);
+        layout.SetColumnSpan(control, 2);
+    }
+
+    private void OpenWindow()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private void ExitApp()
+    {
+        if (downloading)
+        {
+            OpenWindow();
+            status.Text = "Wait for the queue to finish before exiting.";
+            return;
+        }
+        CommitFolder();
+        if (uploadScan != null) uploadScan.Cancel();
+        quitting = true;
+        Close();
+    }
+
+    private void CommitFolder()
+    {
+        if (String.IsNullOrWhiteSpace(folder.Text)) return;
+        try
+        {
+            string path = Path.GetFullPath(folder.Text.Trim());
+            if (path == savedFolder) return;
+            savedFolder = path;
+            SaveSettings();
+        }
+        catch (Exception e) { status.Text = e.Message; }
+    }
+
+    private void SaveSettings()
+    {
+        try { File.WriteAllLines(Settings, new[] { startup.Checked ? "true" : "false", savedFolder }); }
+        catch (Exception e) { status.Text = "Could not save settings. " + e.Message; }
+    }
+
+    private void RegisterStartup()
+    {
+        try
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
+            {
+                var command = Quote(Application.ExecutablePath) + " --tray";
+                if (startup.Checked) key.SetValue("Snatchr", command);
+                else key.DeleteValue("Snatchr", false);
+            }
+        }
+        catch (Exception e) { status.Text = "Could not update Windows startup. " + e.Message; }
+    }
+
+    private async Task InspectAsync()
+    {
+        Uri link;
+        if (detection != null || !TryReadLink(url.Text, out link)) return;
+
+        var request = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
+        detection = request;
+        SetStatus("Detecting formats on " + link.Host + "…", false);
+        try
+        {
+            var result = await RunAsync(new[] { "--socket-timeout", "8", "--retries", "0",
+                "--extractor-retries", "0", "--flat-playlist", "--dump-single-json", "--", link.AbsoluteUri }, null, request.Token);
+            if (detection != request || IsDisposed) return;
+            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            var item = serializer.Deserialize<Dictionary<string, object>>(result);
+            if (item.ContainsKey("entries")) throw new InvalidOperationException("Paste a link to an individual video or audio item.");
+            media = new Media { Link = link.AbsoluteUri, Title = Read(item, "title") };
+            if (String.IsNullOrEmpty(media.Title)) media.Title = link.Host;
+            object formatList;
+            var entries = item.TryGetValue("formats", out formatList) ? formatList as System.Collections.IEnumerable : null;
+            var formats = (entries ?? new[] { item }).OfType<Dictionary<string, object>>()
+                .Where(format => Read(format, "has_drm") != "True").ToArray();
+            var sizes = new SortedSet<int>(formats.Select(Resolution).Where(size => size > 0));
+            double duration = PositiveNumber(item, "duration");
+            foreach (int size in sizes.Where(n => n >= 720))
+                AddQualityButton(new Choice(size, size + "p", "MP4 · " + size + "p", EstimateVideo(formats, size, duration)));
+            if (quality.Controls.Count == 0 && sizes.Count != 0)
+            {
+                string fallback = sizes.Max + "p (best available)";
+                AddQualityButton(new Choice(sizes.Max, fallback, "MP4 · " + fallback, EstimateVideo(formats, sizes.Max, duration)));
+            }
+            if (formats.Any(format => Read(format, "acodec") != "none"))
+                AddQualityButton(new Choice(0, "Audio (MP3)", "Audio · MP3", duration * 245000 / 8));
+            if (quality.Controls.Count == 0) throw new InvalidOperationException("No video resolution or audio format was reported for this link.");
+            ((RadioButton)quality.Controls[0]).Checked = true;
+            add.Enabled = download.Enabled = true;
+            SetStatus(media.Title, false);
+            source.Text = PreviewDetails(item, link.Host);
+            LoadThumbnail(Read(item, "thumbnail"), media);
+        }
+        catch (OperationCanceledException)
+        {
+            if (detection == request && !IsDisposed)
+                SetStatus("Format detection timed out after 30 seconds. Retry or try another link.", true);
+        }
+        catch (Exception e)
+        {
+            if (detection == request && !IsDisposed) SetStatus(e.Message, true);
+        }
+        finally
+        {
+            if (detection == request) detection = null;
+            request.Dispose();
+        }
+    }
+
+    private static int Resolution(Dictionary<string, object> format)
+    {
+        int width, height;
+        if (Read(format, "vcodec") == "none" || !Int32.TryParse(Read(format, "height"), out height) || height <= 0)
+            return 0;
+        return Int32.TryParse(Read(format, "width"), out width) && width > 0 ? Math.Min(width, height) : height;
+    }
+
+    private static double PositiveNumber(Dictionary<string, object> item, string key)
+    {
+        double value;
+        return Double.TryParse(Read(item, key), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+            && value > 0 && !Double.IsInfinity(value) ? value : 0;
+    }
+
+    private static double StreamBytes(Dictionary<string, object> format, double duration)
+    {
+        double bytes = PositiveNumber(format, "filesize");
+        if (bytes > 0) return bytes;
+        bytes = PositiveNumber(format, "filesize_approx");
+        if (bytes > 0) return bytes;
+        double kbps = PositiveNumber(format, "tbr");
+        if (kbps <= 0 && Read(format, "vcodec") == "none") kbps = PositiveNumber(format, "abr");
+        if (kbps <= 0 && Read(format, "acodec") == "none") kbps = PositiveNumber(format, "vbr");
+        return kbps * duration * 125;
+    }
+
+    private static double EstimateVideo(Dictionary<string, object>[] formats, int resolution, double duration)
+    {
+        var matching = formats.Where(format => Resolution(format) == resolution).Reverse().ToArray();
+        var separateAudio = formats.Reverse().Where(format =>
+            Read(format, "vcodec") == "none" && Read(format, "acodec") != "none")
+            .OrderByDescending(format => IsAac(Read(format, "acodec"))).FirstOrDefault();
+        var separateVideo = matching.Where(format => Read(format, "acodec") == "none")
+            .OrderByDescending(format => PositiveNumber(format, "height") == resolution)
+            .ThenByDescending(format => Read(format, "vcodec").StartsWith("avc", StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault();
+        if (separateAudio != null && separateVideo != null)
+        {
+            double videoBytes = StreamBytes(separateVideo, duration);
+            double audioBytes = StreamBytes(separateAudio, duration);
+            return videoBytes > 0 && audioBytes > 0 ? videoBytes + audioBytes : 0;
+        }
+
+        var combined = matching.Where(format => Read(format, "acodec") != "none")
+            .OrderByDescending(format => PositiveNumber(format, "height") == resolution)
+            .ThenByDescending(format => Read(format, "vcodec").StartsWith("avc", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(format => IsAac(Read(format, "acodec"))).FirstOrDefault();
+        return combined != null ? StreamBytes(combined, duration) : separateVideo == null ? 0 : StreamBytes(separateVideo, duration);
+    }
+
+    private static bool IsAac(string codec)
+    {
+        return codec.StartsWith("mp4a", StringComparison.OrdinalIgnoreCase)
+            || codec.StartsWith("aac", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string FormatEstimate(double bytes)
+    {
+        if (bytes <= 0 || Double.IsInfinity(bytes)) return "Size unavailable";
+        if (bytes < 100000) return "< 0.1 MB";
+        return "About " + (bytes / 1000000).ToString(bytes >= 10000000 ? "N0" : "0.#", CultureInfo.CurrentCulture) + " MB";
+    }
+
+    private static string PreviewDetails(Dictionary<string, object> item, string host)
+    {
+        string site = Read(item, "extractor_key");
+        if (String.IsNullOrEmpty(site) || site == "Generic") site = host;
+        else if (site == "Youtube") site = "YouTube";
+        double seconds;
+        if (!Double.TryParse(Read(item, "duration"), NumberStyles.Float, CultureInfo.InvariantCulture, out seconds)
+            || seconds <= 0 || seconds > Int32.MaxValue) return site;
+        var duration = TimeSpan.FromSeconds(Math.Floor(seconds));
+        return site + " · " + duration.ToString(duration.TotalHours < 1 ? @"m\:ss" : @"h\:mm\:ss");
+    }
+
+    private async void LoadThumbnail(string address, Media expected)
+    {
+        Uri imageUri;
+        if (!TryReadLink(address, out imageUri)) return;
+        try
+        {
+            using (var client = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(8), MaxResponseContentBufferSize = 4 * 1024 * 1024 })
+            {
+                var bytes = await client.GetByteArrayAsync(imageUri);
+                if (IsDisposed || media != expected) return;
+                using (var input = new MemoryStream(bytes))
+                using (var image = Image.FromStream(input))
+                    ReplaceThumbnail(new Bitmap(image));
+            }
+        }
+        catch (System.Net.Http.HttpRequestException) { }
+        catch (OperationCanceledException) { }
+        catch (ArgumentException) { }
+    }
+
+    private void ReplaceThumbnail(Image image)
+    {
+        var previous = thumbnail.Image;
+        thumbnail.Image = image;
+        if (previous != null) previous.Dispose();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr SetCueBanner(IntPtr handle, int message, IntPtr options, string text);
+
+    private static TableLayoutPanel CreateListHeader(Label heading, params Button[] buttons)
+    {
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, Height = 39, ColumnCount = 2, RowCount = 1 };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        heading.Anchor = AnchorStyles.Left;
+        heading.Margin = Padding.Empty;
+        header.Controls.Add(heading, 0, 0);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.RightToLeft };
+        actions.Controls.AddRange(buttons);
+        header.Controls.Add(actions, 1, 0);
+        return header;
+    }
+
+    private static ListView CreateJobList()
+    {
+        var view = new ListView
+        {
+            Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, HideSelection = false,
+            ShowItemToolTips = true, BorderStyle = BorderStyle.None
+        };
+        view.Columns.Add("Title", 162);
+        view.Columns.Add("Format", 89);
+        view.Columns.Add("Status", 83);
+        var minimumWidths = new[] { 104, 82, 76 };
+        Func<int, int, int> limitWidth = (index, requested) =>
+        {
+            int others = view.Columns.Cast<ColumnHeader>()
+                .Where(column => column.Index != index)
+                .Sum(column => Math.Max(column.Width, minimumWidths[column.Index]));
+            int available = view.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - others;
+            return Math.Max(minimumWidths[index], Math.Min(requested, available));
+        };
+        view.ColumnWidthChanging += delegate(object sender, ColumnWidthChangingEventArgs e)
+        {
+            if (e.NewWidth < 0) return;
+            int limited = limitWidth(e.ColumnIndex, e.NewWidth);
+            if (limited == e.NewWidth) return;
+            e.Cancel = true;
+            e.NewWidth = limited;
+        };
+
+        bool correcting = false;
+        bool correctionPending = false;
+        view.ColumnWidthChanged += delegate
+        {
+            if (correcting || correctionPending || !view.IsHandleCreated) return;
+            correctionPending = true;
+            view.BeginInvoke((MethodInvoker)delegate
+            {
+                correctionPending = false;
+                if (view.IsDisposed) return;
+                correcting = true;
+                try
+                {
+                    foreach (ColumnHeader column in view.Columns)
+                    {
+                        int limited = limitWidth(column.Index, column.Width);
+                        if (column.Width != limited) column.Width = limited;
+                    }
+                }
+                finally { correcting = false; }
+            });
+        };
+        return view;
+    }
+
+    private static Control WrapList(ListView view)
+    {
+        return new RoundedFrame(view, 10) { Dock = DockStyle.Fill, Padding = new Padding(2, 4, 2, 4) };
+    }
+
+    private void UpdateJobs()
+    {
+        queueHeading.Text = "Queue (" + list.Items.Count + ")";
+        downloadsHeading.Text = "Downloads (" + downloads.Items.Count + ")";
+        downloadAll.Enabled = pending.Count > 0;
+        UpdateQueueActions();
+    }
+
+    private void UpdateQueueActions()
+    {
+        startSelected.Visible = removeSelected.Visible = list.SelectedItems.Count > 0;
+    }
+
+    private Download SelectedDownload()
+    {
+        return downloads.SelectedItems.Count == 1 ? downloads.SelectedItems[0].Tag as Download : null;
+    }
+
+    private void UpdateDownloadActions()
+    {
+        var job = SelectedDownload();
+        cancelDownload.Visible = job != null && job == activeDownload;
+        cancelDownload.Enabled = activeCancellation != null && !activeCancellation.IsCancellationRequested;
+        openFolder.Visible = job != null && job.Completed;
+    }
+
+    private void CancelSelectedDownload()
+    {
+        var job = SelectedDownload();
+        if (job == null || job != activeDownload || activeCancellation == null || activeCancellation.IsCancellationRequested) return;
+        job.Row.SubItems[2].Text = "Canceling…";
+        activeCancellation.Cancel();
+        UpdateDownloadActions();
+    }
+
+    private void OpenSelectedFolder()
+    {
+        var job = SelectedDownload();
+        if (job == null || !job.Completed) return;
+        try
+        {
+            if (!Directory.Exists(job.Folder)) throw new DirectoryNotFoundException("The saved download folder no longer exists.");
+            using (Process.Start(new ProcessStartInfo(job.Folder) { UseShellExecute = true })) { }
+        }
+        catch (Exception e) { SetStatus(e.Message, false); }
+    }
+
+    private async Task ApplySelectionAsync(bool start)
+    {
+        var jobs = list.SelectedItems.Cast<ListViewItem>().Select(row => (Download)row.Tag).ToArray();
+        if (jobs.Length == 0) return;
+        var selected = new HashSet<Download>(jobs);
+        RemoveJobs(pending, selected);
+        RemoveJobs(scheduled, selected);
+        RemoveJobs(next, selected);
+        foreach (var job in jobs)
+        {
+            if (start)
+            {
+                job.Row.SubItems[2].Text = "Up next";
+                next.Enqueue(job);
+            }
+            else job.Row.Remove();
+        }
+        UpdateJobs();
+        list.Focus();
+        if (start) await RunDownloadsAsync();
+    }
+
+    private static void RemoveJobs(Queue<Download> queue, HashSet<Download> selected)
+    {
+        int count = queue.Count;
+        for (int i = 0; i < count; i++)
+        {
+            var job = queue.Dequeue();
+            if (!selected.Contains(job)) queue.Enqueue(job);
+        }
+    }
+
+    private Control CreateUploadView()
+    {
+        var view = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 6, 22, 14), ColumnCount = 1, RowCount = 5 };
+        view.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 31));
+        view.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+        var search = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        search.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        search.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        search.Controls.Add(WrapTextBox(profile), 0, 0);
+        search.Controls.Add(scanUploads, 1, 0);
+        profile.HandleCreated += delegate { SetCueBanner(profile.Handle, 0x1501, new IntPtr(1), "Paste a profile or channel link"); };
+        scanUploads.Anchor = AnchorStyles.Left;
+        scanStatus.AutoEllipsis = true;
+        var scanSummary = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        scanSummary.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        scanSummary.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        scanSummary.Controls.Add(scanStatus, 0, 0);
+        scanSummary.Controls.Add(scanDetails, 1, 0);
+        scanDetails.LinkClicked += delegate
+        {
+            if (!String.IsNullOrEmpty(scanError))
+                MessageBox.Show(this, scanError, "Scan details", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
+        view.Controls.Add(search, 0, 0);
+        view.Controls.Add(scanSummary, 0, 1);
+        var paging = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        paging.Controls.AddRange(new Control[] { selectUploads, previousUploads, uploadPageLabel, nextUploads });
+        selectUploads.Margin = new Padding(3, 5, 12, 0);
+        view.Controls.Add(paging, 0, 2);
+        selectUploads.Enabled = false;
+        uploads.Columns.Add("Title", 375);
+        uploads.Columns.Add("Type", 100);
+        uploads.Columns.Add("Duration", 90);
+        uploads.Columns.Add("Uploaded", 126);
+        view.Controls.Add(WrapList(uploads), 0, 3);
+
+        var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, BackColor = Color.FromArgb(235, 241, 248) };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int index = 0; index < 3; index++) footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        selectionCount.Anchor = AnchorStyles.Left;
+        uploadFormat.Anchor = AnchorStyles.Left;
+        uploadFormat.Items.AddRange(new object[] { "MP4 · Best available", "MP4 · 1080p preferred", "MP4 · 720p preferred", "Audio · MP3" });
+        uploadFormat.SelectedIndex = 0;
+        footer.Controls.Add(selectionCount, 0, 0);
+        footer.Controls.Add(uploadFormat, 1, 0);
+        footer.Controls.Add(queueUploads, 2, 0);
+        footer.Controls.Add(downloadUploads, 3, 0);
+        foreach (var button in new[] { scanUploads, queueUploads, downloadUploads })
+        {
+            button.Anchor = AnchorStyles.Left;
+            button.MinimumSize = new Size(0, 34);
+            StyleButton(button, button == queueUploads ? Color.White : Color.FromArgb(0, 97, 175),
+                button == queueUploads ? ForeColor : Color.White);
+        }
+        view.Controls.Add(footer, 0, 4);
+
+        scanUploads.Click += async delegate { await ScanUploadsAsync(); };
+        profile.KeyDown += async delegate(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter || uploadScan != null) return;
+            e.SuppressKeyPress = true;
+            await ScanUploadsAsync();
+        };
+        selectUploads.Click += delegate
+        {
+            if (checkedUploads.Count < uploadRows.Count) checkedUploads.UnionWith(uploadRows);
+            else checkedUploads.Clear();
+            SetVisibleUploadChecks();
+            UpdateUploadSelection();
+        };
+        previousUploads.Click += delegate { uploadPage--; ShowUploadPage(); };
+        nextUploads.Click += delegate { uploadPage++; ShowUploadPage(); };
+        uploads.ItemChecked += delegate(object sender, ItemCheckedEventArgs e)
+        {
+            if (updatingUploadChecks) return;
+            if (e.Item.Checked) checkedUploads.Add(e.Item);
+            else checkedUploads.Remove(e.Item);
+            UpdateUploadSelection();
+        };
+        queueUploads.Click += async delegate { await SubmitUploadsAsync(false); };
+        downloadUploads.Click += async delegate { await SubmitUploadsAsync(true); };
+        UpdateUploadSelection();
+        return view;
+    }
+
+    private void SetVisibleUploadChecks()
+    {
+        updatingUploadChecks = true;
+        try { foreach (ListViewItem row in uploads.Items) row.Checked = checkedUploads.Contains(row); }
+        finally { updatingUploadChecks = false; }
+    }
+
+    private void ShowUploadPage(bool append = false)
+    {
+        updatingUploadChecks = true;
+        uploads.BeginUpdate();
+        try
+        {
+            if (!append) uploads.Items.Clear();
+            int offset = uploads.Items.Count;
+            var rows = uploadRows.Skip(uploadPage * UploadPageSize + offset).Take(UploadPageSize - offset).ToArray();
+            foreach (var row in rows) row.Checked = checkedUploads.Contains(row);
+            if (rows.Length > 0) uploads.Items.AddRange(rows);
+        }
+        finally { uploads.EndUpdate(); updatingUploadChecks = false; }
+        UpdateUploadSelection();
+    }
+
+    private void UpdateUploadSelection()
+    {
+        int count = checkedUploads.Count;
+        int total = uploadRows.Count;
+        int pages = (total + UploadPageSize - 1) / UploadPageSize;
+        selectUploads.Enabled = total > 0;
+        selectUploads.CheckState = count == 0 ? CheckState.Unchecked
+            : count == total ? CheckState.Checked : CheckState.Indeterminate;
+        previousUploads.Enabled = uploadPage > 0;
+        nextUploads.Enabled = uploadPage + 1 < pages;
+        uploadPageLabel.Text = pages == 0 ? "" : "Page " + (uploadPage + 1) + " of " + pages;
+        selectionCount.Text = count.ToString("N0") + " selected";
+        queueUploads.Enabled = downloadUploads.Enabled = count > 0;
+    }
+
+    private static bool IsSite(Uri url, string domain)
+    {
+        return url.Host.Equals(domain, StringComparison.OrdinalIgnoreCase)
+            || url.Host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static Uri ReadProfile(string text, out string site)
+    {
+        site = "";
+        Uri url;
+        if (!TryReadLink(text, out url)) return null;
+        string path = url.AbsolutePath.Trim('/');
+        string normalized;
+        if (IsSite(url, "youtube.com") && Regex.IsMatch(path, @"^(?:@[^/]+|(?:channel|user|c)/[^/]+)(?:/(?:videos|shorts|streams|featured))?$", RegexOptions.IgnoreCase))
+        {
+            site = "YouTube";
+            normalized = "https://www.youtube.com/" + Regex.Replace(path, @"/(?:videos|shorts|streams|featured)$", "", RegexOptions.IgnoreCase);
+        }
+        else if (IsSite(url, "tiktok.com") && Regex.IsMatch(path, @"^@[A-Za-z0-9._]+$"))
+        {
+            site = "TikTok";
+            normalized = "https://www.tiktok.com/" + path;
+        }
+        else if (IsSite(url, "instagram.com") && Regex.IsMatch(path, @"^[A-Za-z0-9._]+(?:/reels)?$", RegexOptions.IgnoreCase)
+            && !Regex.IsMatch(path.Split('/')[0], @"^(?:\.+|reels?|explore|accounts|stories|p|tv)$", RegexOptions.IgnoreCase))
+        {
+            site = "Instagram";
+            normalized = "https://www.instagram.com/" + path.Split('/')[0] + "/reels/";
+        }
+        else if (IsSite(url, "facebook.com"))
+        {
+            site = "Facebook";
+            var id = path.Equals("profile.php", StringComparison.OrdinalIgnoreCase)
+                ? Regex.Match(url.Query, @"(?:^\?|&)id=(\d+)(?:&|$)", RegexOptions.IgnoreCase)
+                : Regex.Match(path, @"^people/[^/]+/(\d+)(?:/reels)?$", RegexOptions.IgnoreCase);
+            string page = path.Split('/')[0];
+            if (id.Success)
+                normalized = "https://www.facebook.com/profile.php?id=" + id.Groups[1].Value + "&sk=reels_tab";
+            else if (Regex.IsMatch(path, @"^[A-Za-z0-9.]+(?:/reels)?$", RegexOptions.IgnoreCase) &&
+                !Regex.IsMatch(page, @"^(?:\.+|reels?|watch|videos|groups|events|marketplace|share|login|profile\.php)$", RegexOptions.IgnoreCase))
+                normalized = "https://www.facebook.com/" + page + "/reels/";
+            else return null;
+        }
+        else return null;
+        return new Uri(normalized);
+    }
+
+    private async Task ScanUploadsAsync()
+    {
+        if (uploadScan != null) { uploadScan.Cancel(); return; }
+        string site;
+        var target = ReadProfile(profile.Text, out site);
+        scanDetails.Visible = false;
+        scanError = null;
+        if (target == null)
+        {
+            scanStatus.Text = "Enter a YouTube, TikTok, Instagram, or Facebook profile URL.";
+            return;
+        }
+        bool browserReels = site == "Instagram" || site == "Facebook";
+        checkedUploads.Clear();
+        uploadRows.Clear();
+        uploadPage = 0;
+        ShowUploadPage();
+        var request = new System.Threading.CancellationTokenSource();
+        uploadScan = request;
+        profile.ReadOnly = true;
+        scanUploads.Text = "Stop scan";
+        scanStatus.Text = "Scanning " + site + "…";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        bool skipped = false;
+        using (var results = new BlockingCollection<string>(128))
+        using (var refresh = new System.Windows.Forms.Timer { Interval = 75 })
+        {
+            Action<int> render = limit =>
+            {
+                if (IsDisposed || quitting || results.Count == 0) return;
+                var rows = new List<ListViewItem>();
+                string line;
+                for (int index = 0; index < limit && results.TryTake(out line); index++)
+                {
+                    try
+                    {
+                        var item = serializer.Deserialize<Dictionary<string, object>>(line);
+                        string message = Read(item, "status");
+                        if (!String.IsNullOrEmpty(message))
+                        {
+                            scanStatus.Text = message;
+                            continue;
+                        }
+                        var row = CreateUploadRow(item, target, site, seen);
+                        if (row != null) rows.Add(row);
+                    }
+                    catch (ArgumentException) { skipped = true; }
+                    catch (InvalidOperationException) { skipped = true; }
+                }
+                if (rows.Count == 0) return;
+                uploadRows.AddRange(rows);
+                if (uploads.Items.Count < UploadPageSize) ShowUploadPage(true);
+                else UpdateUploadSelection();
+                scanStatus.Text = "Scanning " + site + " · " + uploadRows.Count.ToString("N0") + " found…";
+            };
+            refresh.Tick += delegate { render(64); };
+            refresh.Start();
+            try
+            {
+                Action<string> receive = line =>
+                {
+                    if (line.StartsWith("{", StringComparison.Ordinal)) results.Add(line, request.Token);
+                };
+                if (browserReels) await RunReelsScanAsync(target, site, request.Token, receive);
+                else await RunAsync(new[] { "--yes-playlist", "--flat-playlist", "--lazy-playlist",
+                    "--dump-json", "--skip-download", "--no-abort-on-error", "--", target.AbsoluteUri },
+                    null, request.Token, receive);
+                render(128);
+                scanStatus.Text = uploadRows.Count == 0 ? "No uploads were listed by " + site + "."
+                    : (skipped ? "Partial scan" : browserReels ? "Reels tab reached the bottom" : "Scan complete")
+                        + " · " + uploadRows.Count.ToString("N0") + (browserReels ? " Reels found" : " uploads");
+            }
+            catch (OperationCanceledException)
+            {
+                render(128);
+                if (!IsDisposed) scanStatus.Text = "Scan stopped · " + uploadRows.Count.ToString("N0") + " found";
+            }
+            catch (Exception e)
+            {
+                if (IsDisposed || quitting) return;
+                render(128);
+                scanStatus.Text = uploadRows.Count > 0
+                    ? "Partial scan · " + uploadRows.Count.ToString("N0") + " uploads"
+                    : site + " scan failed.";
+                scanError = e.Message;
+                scanDetails.Visible = true;
+            }
+            finally
+            {
+                uploadScan = null;
+                request.Dispose();
+                if (!IsDisposed)
+                {
+                    profile.ReadOnly = false;
+                    scanUploads.Text = "Scan uploads";
+                    UpdateUploadSelection();
+                }
+            }
+        }
+    }
+
+    private static Task<string> RunReelsScanAsync(Uri target, string site, System.Threading.CancellationToken cancellation, Action<string> receive)
+    {
+        return RunReelsBrowserAsync(site, new[] { target.AbsoluteUri }, cancellation, receive);
+    }
+
+    private void ShowSessionSettings()
+    {
+        using (var dialog = new Form
+        {
+            Text = "Snatchr Settings", ClientSize = new Size(400, 156), AutoScaleMode = AutoScaleMode.Font,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+            ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, Font = Font
+        })
+        {
+            var content = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            var explanation = new Label { Text = "Browser sign-ins", AutoSize = true, Margin = new Padding(3, 3, 3, 9) };
+            var status = new Label { AutoSize = true, MaximumSize = new Size(366, 0), Text = "Clear cookies to require sign-in on the next scan." };
+            var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            content.Controls.AddRange(new Control[] { explanation, actions, status });
+            dialog.Controls.Add(content);
+            bool clearing = false;
+            dialog.FormClosing += delegate(object sender, FormClosingEventArgs e) { if (clearing) e.Cancel = true; };
+            foreach (string site in new[] { "Facebook", "Instagram" })
+            {
+                var clear = new SoftButton { Text = "Clear " + site + " sign-in", AutoSize = true };
+                StyleButton(clear, Color.White, ForeColor);
+                actions.Controls.Add(clear);
+                clear.Click += async delegate
+                {
+                    if (uploadScan != null)
+                    {
+                        status.Text = "Stop the current scan before clearing a sign-in.";
+                        return;
+                    }
+                    if (MessageBox.Show(dialog, "Clear the saved " + site + " sign-in from Snatchr's Chrome profile?",
+                        "Clear sign-in", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    clearing = true;
+                    actions.Enabled = false;
+                    status.Text = "Clearing " + site + " cookies…";
+                    try
+                    {
+                        if (Directory.Exists(ReelsProfileDirectory(site)))
+                            await RunReelsBrowserAsync(site, new[] { "--clear-session", "https://www." + site.ToLowerInvariant() + ".com/" },
+                                System.Threading.CancellationToken.None, null);
+                        status.Text = site + " sign-in cleared. Scan again to sign in.";
+                    }
+                    catch (Exception e) { status.Text = e.Message; }
+                    finally
+                    {
+                        clearing = false;
+                        actions.Enabled = true;
+                    }
+                };
+            }
+            dialog.ShowDialog(this);
+        }
+    }
+
+    private static Task<string> RunReelsBrowserAsync(string site, string[] command, System.Threading.CancellationToken cancellation, Action<string> receive)
+    {
+        string deno = Path.Combine(Tools, "deno.exe");
+        string scanner = Path.Combine(Tools, "browser-reels.cjs");
+        if (!File.Exists(deno) || !File.Exists(scanner) ||
+            !File.Exists(Path.Combine(Tools, "node_modules", "playwright-core", "package.json")))
+            throw new FileNotFoundException("The portable Reels scanner is missing. Extract the complete Snatchr package again.");
+
+        return RunToolAsync(deno, new[] { "run", "-A", "--no-config", "--node-modules-dir=manual", scanner,
+            ReelsProfileDirectory(site) }.Concat(command), null, cancellation, receive);
+    }
+
+    private static string ReelsProfileDirectory(string site)
+    {
+        // Reuse the dedicated browser profile established during testing in this workspace.
+        for (var parent = new DirectoryInfo(Root); parent != null; parent = parent.Parent)
+        {
+            string existing = Path.Combine(parent.FullName, "Repo", site.ToLowerInvariant() + "-session-test", "chrome-profile");
+            if (File.Exists(Path.Combine(existing, "Local State"))) return existing;
+        }
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Snatchr", site + "Profile");
+    }
+
+    private static ListViewItem CreateUploadRow(Dictionary<string, object> item, Uri target, string site, HashSet<string> seen)
+    {
+        string id = Read(item, "id");
+        string address = Read(item, "webpage_url");
+        Uri link;
+        if (!TryReadLink(address, out link) && !TryReadLink(Read(item, "url"), out link) &&
+            (site != "YouTube" || !Regex.IsMatch(id, @"^[A-Za-z0-9_-]{11}$") ||
+             !TryReadLink("https://www.youtube.com/watch?v=" + id, out link))) return null;
+        if (Uri.Compare(link, target, UriComponents.PathAndQuery, UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0
+            || !seen.Add(String.IsNullOrEmpty(id) ? link.AbsoluteUri : id)) return null;
+        string title = Read(item, "title");
+        if (String.IsNullOrWhiteSpace(title)) title = id.Length > 0 ? id : link.AbsoluteUri;
+        string state = Read(item, "live_status");
+        string kind = state == "was_live" || state == "post_live" ? "Live replay"
+            : state == "is_live" ? "Live" : state == "is_upcoming" ? "Upcoming"
+            : link.AbsolutePath.StartsWith("/shorts/") ? "Short"
+            : link.AbsolutePath.StartsWith("/reel/") ? "Reel" : "Video";
+        double seconds = PositiveNumber(item, "duration");
+        var duration = seconds > 0 && seconds < TimeSpan.MaxValue.TotalSeconds
+            ? TimeSpan.FromSeconds(seconds).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss") : "—";
+        DateTime uploaded;
+        string date = DateTime.TryParseExact(Read(item, "upload_date"), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out uploaded)
+            ? uploaded.ToString("MMM d, yyyy", CultureInfo.CurrentCulture) : "—";
+        return new ListViewItem(new[] { title, kind, duration, date })
+        {
+            Tag = new Media { Title = title, Link = link.AbsoluteUri }, ToolTipText = title
+        };
+    }
+
+    private async Task SubmitUploadsAsync(bool startNow)
+    {
+        var selected = uploadRows.Where(checkedUploads.Contains).ToArray();
+        if (selected.Length == 0) return;
+        string destination;
+        try { destination = PrepareDestination(); }
+        catch (Exception e) { scanStatus.Text = e.Message; return; }
+        int size = new[] { -1, 1080, 720, 0 }[uploadFormat.SelectedIndex];
+        string label = uploadFormat.Text;
+        var choice = new Choice(size, label, label, 0, true);
+        foreach (var row in selected) EnqueueDownload((Media)row.Tag, choice, destination, startNow);
+        checkedUploads.Clear();
+        SetVisibleUploadChecks();
+        UpdateUploadSelection();
+        UpdateJobs();
+        if (uploadScan == null)
+            scanStatus.Text = selected.Length.ToString("N0") + (startNow ? " scheduled for download" : " added to queue");
+        if (startNow) await RunDownloadsAsync();
+    }
+
+    private string PrepareDestination()
+    {
+        if (String.IsNullOrWhiteSpace(folder.Text)) throw new InvalidOperationException("Choose a download folder in Single Link.");
+        string destination = Path.GetFullPath(folder.Text.Trim());
+        Directory.CreateDirectory(destination);
+        CommitFolder();
+        return destination;
+    }
+
+    private void EnqueueDownload(Media item, Choice choice, string destination, bool startNow)
+    {
+        var row = new ListViewItem(new[] { item.Title, choice.ToString(), startNow ? "Up next" : "Waiting" });
+        var job = new Download { Media = item, Choice = choice, Folder = destination, Row = row };
+        row.Tag = job;
+        list.Items.Add(row);
+        if (startNow) next.Enqueue(job);
+        else pending.Enqueue(job);
+    }
+
+    private async Task SubmitAsync(bool startNow)
+    {
+        if (selectedChoice == null || media == null) return;
+        string destination;
+        try { destination = PrepareDestination(); }
+        catch (Exception e) { status.Text = e.Message; return; }
+
+        EnqueueDownload(media, selectedChoice, destination, startNow);
+        list.Items[list.Items.Count - 1].EnsureVisible();
+
+        url.Clear();
+        url.Focus();
+        UpdateJobs();
+        SetStatus(startNow ? (downloading ? "Scheduled after the active download." : "Download started.") : "Added to the queue.", false);
+        if (startNow) await RunDownloadsAsync();
+    }
+
+    private async Task DownloadAllAsync()
+    {
+        while (pending.Count > 0)
+        {
+            var job = pending.Dequeue();
+            job.Row.SubItems[2].Text = "Scheduled";
+            scheduled.Enqueue(job);
+        }
+        UpdateJobs();
+        await RunDownloadsAsync();
+    }
+
+    private async Task RunDownloadsAsync()
+    {
+        if (downloading) return;
+        downloading = true;
+        try
+        {
+            while (next.Count > 0 || scheduled.Count > 0)
+            {
+                var job = next.Count > 0 ? next.Dequeue() : scheduled.Dequeue();
+                job.Row.Remove();
+                job.Row.SubItems[2].Text = "Preparing…";
+                activeDownload = job;
+                activeCancellation = new System.Threading.CancellationTokenSource();
+                downloads.Items.Add(job.Row);
+                UpdateDownloadActions();
+                job.Row.EnsureVisible();
+                UpdateJobs();
+                try
+                {
+                    await RunAsync(DownloadArguments(job), new Progress<string>(line =>
+                    {
+                        if (activeDownload == job && !activeCancellation.IsCancellationRequested && line.StartsWith("PROGRESS:"))
+                            job.Row.SubItems[2].Text = line.Substring(9).Trim();
+                    }), activeCancellation.Token);
+                    job.Completed = true;
+                    job.Row.SubItems[2].Text = "Complete";
+                }
+                catch (OperationCanceledException)
+                {
+                    job.Row.SubItems[2].Text = "Canceled";
+                }
+                catch (Exception e)
+                {
+                    job.Row.SubItems[2].Text = "Failed";
+                    job.Row.ToolTipText = e.Message;
+                }
+                finally
+                {
+                    activeDownload = null;
+                    activeCancellation.Dispose();
+                    activeCancellation = null;
+                    UpdateDownloadActions();
+                }
+            }
+        }
+        finally { downloading = false; }
+    }
+
+    private static IEnumerable<string> DownloadArguments(Download job)
+    {
+        var args = new List<string> {
+            "--newline", "--progress", "--progress-template", "download:PROGRESS:%(progress._percent_str)s  %(progress._speed_str)s",
+            "--windows-filenames", "--no-overwrites", "-P", job.Folder,
+            "-o", "%(title).150B [%(id)s]" + (job.Choice.Size == 0 ? "" : job.Choice.Preferred ? " %(resolution)s" : " " + job.Choice.Size.ToString(CultureInfo.InvariantCulture) + "p") + ".%(ext)s"
+        };
+        if (job.Choice.Size == 0)
+            args.AddRange(new[] { "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0" });
+        else if (job.Choice.Preferred)
+        {
+            string sort = job.Choice.Size < 0 ? "res" : "res:" + job.Choice.Size.ToString(CultureInfo.InvariantCulture);
+            args.AddRange(new[] { "-f", "bv*+ba/b", "-S", sort + ",vcodec:h264,acodec:aac",
+                "--merge-output-format", "mp4", "--remux-video", "mp4" });
+        }
+        else
+        {
+            string size = job.Choice.Size.ToString(CultureInfo.InvariantCulture);
+            string landscape = "[height=" + size + "][width>=?" + size + "]";
+            string portrait = "[width=" + size + "][height>=?" + size + "]";
+            args.AddRange(new[] {
+                "-f", "bv" + landscape + "+ba/bv" + portrait + "+ba/b" + landscape + "/b" + portrait
+                    + "/bv" + landscape + "/bv" + portrait,
+                "-S", "vcodec:h264,acodec:aac", "--merge-output-format", "mp4", "--remux-video", "mp4"
+            });
+        }
+        args.AddRange(new[] { "--", job.Media.Link });
+        return args;
+    }
+
+    private static async Task<string> RunAsync(IEnumerable<string> arguments, IProgress<string> progress,
+        System.Threading.CancellationToken cancellation = default(System.Threading.CancellationToken), Action<string> profileOutput = null)
+    {
+        var bundled = Path.Combine(Tools, "yt-dlp.exe");
+
+        var args = new List<string>();
+
+        if (!File.Exists(bundled)) throw new FileNotFoundException("The portable yt-dlp engine is missing.");
+
+        if (profileOutput == null) args.AddRange(new[] { "--no-playlist", "--playlist-items", "1" });
+        args.AddRange(new[] { "--ignore-config", "--no-cache-dir",
+            "--socket-timeout", "20", "--encoding", "utf-8", "--ffmpeg-location", Tools });
+        var deno = Path.Combine(Tools, "deno.exe");
+
+        if (File.Exists(deno)) args.AddRange(new[] { "--js-runtimes", "deno:" + deno });
+
+        args.AddRange(arguments);
+        return await RunToolAsync(bundled, args, progress, cancellation, profileOutput);
+    }
+
+    private static async Task<string> RunToolAsync(string executable, IEnumerable<string> arguments, IProgress<string> progress,
+        System.Threading.CancellationToken cancellation, Action<string> profileOutput)
+    {
+        using (var process = new Process())
+        {
+            process.StartInfo = new ProcessStartInfo(executable, String.Join(" ", arguments.Select(Quote)))
+            {
+                WorkingDirectory = Root,
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            };
+            cancellation.ThrowIfCancellationRequested();
+            using (var job = CreateJobObject(IntPtr.Zero, null))
+            {
+                process.Start();
+                bool joinedJob = !job.IsInvalid && AssignProcessToJobObject(job, process.Handle);
+                var stopped = new TaskCompletionSource<bool>();
+                using (cancellation.Register(delegate
+                {
+                    Task.Run(delegate
+                    {
+                        try { StopProcessTree(process, joinedJob ? job : null); }
+                        finally { stopped.TrySetResult(true); }
+                    });
+                }))
+                {
+                    var output = profileOutput == null ? ReadOutputAsync(process.StandardOutput, progress)
+                        : Task.Run(() => ReadOutputAsync(process.StandardOutput, progress, profileOutput));
+                    var errors = process.StandardError.ReadToEndAsync();
+                    var streams = Task.WhenAll(output, errors);
+                    await Task.WhenAny(streams, stopped.Task);
+                    if (!cancellation.IsCancellationRequested)
+                    {
+                        await streams;
+                        await Task.Run(() => process.WaitForExit());
+                    }
+                    if (cancellation.IsCancellationRequested)
+                    {
+                        await stopped.Task;
+                        if (profileOutput != null)
+                        {
+                            try { await streams; }
+                            catch (OperationCanceledException) { }
+                        }
+                        cancellation.ThrowIfCancellationRequested();
+                    }
+                    if (process.ExitCode != 0 || profileOutput != null)
+                    {
+                        string message = errors.Result.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                            .LastOrDefault(line => line.StartsWith("ERROR:", StringComparison.Ordinal));
+                        if (message != null || process.ExitCode != 0)
+                            throw new InvalidOperationException(message ?? "The downloader failed with exit code " + process.ExitCode + ".");
+                    }
+                    return output.Result;
+                }
+            }
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool AssignProcessToJobObject(Microsoft.Win32.SafeHandles.SafeFileHandle job, IntPtr process);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool TerminateJobObject(Microsoft.Win32.SafeHandles.SafeFileHandle job, uint exitCode);
+
+    private static void StopProcessTree(Process process, Microsoft.Win32.SafeHandles.SafeFileHandle job)
+    {
+        if (job != null && TerminateJobObject(job, 1))
+        {
+            process.WaitForExit();
+            return;
+        }
+        try
+        {
+            if (process.HasExited) return;
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "taskkill.exe"), "/PID " + process.Id + " /T /F")
+            {
+                UseShellExecute = false, CreateNoWindow = true
+            };
+            using (var stop = Process.Start(info))
+                stop.WaitForExit(3000);
+        }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+
+        try
+        {
+            if (!process.HasExited) process.Kill();
+            process.WaitForExit();
+        }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+    }
+
+    private static async Task<string> ReadOutputAsync(StreamReader reader, IProgress<string> progress, Action<string> profileOutput = null)
+    {
+        if (progress == null && profileOutput == null) return await reader.ReadToEndAsync().ConfigureAwait(false);
+        Action<string> report = profileOutput ?? progress.Report;
+        string line;
+        while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null) report(line);
+        return "";
+    }
+
+    private static string Quote(string value)
+    {
+        return "\"" + Regex.Replace(value, @"(\\*)(""|$)", match =>
+            new string('\\', match.Groups[1].Length * 2) + (match.Groups[2].Length == 0 ? "" : "\\\"")) + "\"";
+    }
+
+    private static string Read(Dictionary<string, object> item, string key)
+    {
+        object value;
+        return item.TryGetValue(key, out value) ? Convert.ToString(value, CultureInfo.InvariantCulture) : "";
+    }
+
+    private sealed class Choice
+    {
+        public readonly int Size;
+        public readonly string ButtonLabel;
+        private readonly string label;
+        public readonly double EstimatedBytes;
+        public readonly bool Preferred;
+        public Choice(int size, string buttonLabel, string label, double estimatedBytes, bool preferred = false)
+        {
+            Size = size;
+            ButtonLabel = buttonLabel;
+            EstimatedBytes = estimatedBytes;
+            Preferred = preferred;
+            this.label = label;
+        }
+        public override string ToString() { return label; }
+    }
+
+    private sealed class Media { public string Title, Link; }
+    private sealed class Download { public Media Media; public Choice Choice; public string Folder; public ListViewItem Row; public bool Completed; }
+}
