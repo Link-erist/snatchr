@@ -1,0 +1,15 @@
+/Repo/
+/dist/
+/Snatchr-Browse-Mockup.html
+/node_modules/
+/.vs/
+/.env
+/.env.*
+bin/
+obj/
+chrome-profile/
+settings.txt
+cookies*.txt
+*.exe
+*.zip
+*.log
