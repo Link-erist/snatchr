@@ -90,7 +90,10 @@ async function scan(page, platform, seen) {
 
 async function run() {
     const clear = url === '--clear-session';
-    const target = new URL(clear ? process.argv[4] : url);
+    const check = url === '--check-session';
+    const login = url === '--sign-in';
+    const sessionCommand = clear || check || login;
+    const target = new URL(sessionCommand ? process.argv[4] : url);
     const domain = target.hostname.replace(/^www\./, '');
     const platforms = {
         'instagram.com': { label: 'Instagram', login: 'https://www.instagram.com/accounts/login/', session: ['sessionid'] },
@@ -100,7 +103,7 @@ async function run() {
     const path = target.pathname.toLowerCase();
     const name = /^\/([\w.]+)\/reels\/$/.exec(path)?.[1];
     const pageId = domain === 'facebook.com' && path === '/profile.php' ? target.searchParams.get('id') : null;
-    if (!site || !profileDirectory || target.protocol !== 'https:' || (!clear && !name && !/^\d+$/.test(pageId || ''))) {
+    if (!site || !profileDirectory || target.protocol !== 'https:' || (!sessionCommand && !name && !/^\d+$/.test(pageId || ''))) {
         throw new Error('Enter a valid Instagram or Facebook profile or Reels tab URL.');
     }
     const platform = { ...site, domain, name, pageId };
@@ -122,7 +125,16 @@ async function run() {
     }
 
     if (clear) {
-        await withBrowser(true, context => context.clearCookies());
+        await withBrowser(true, async (context, page) => {
+            const devtools = await context.newCDPSession(page);
+            for (const host of [domain, 'www.' + domain, 'm.' + domain]) {
+                await devtools.send('Storage.clearDataForOrigin', {
+                    origin: 'https://' + host, storageTypes: 'all'
+                });
+            }
+            await context.clearCookies();
+            if ((await context.cookies()).length) throw new Error('Chrome still reports saved cookies after clearing.');
+        });
         return;
     }
 
@@ -131,14 +143,22 @@ async function run() {
         return site.session.every(name => cookies.some(cookie => cookie.name === name));
     }
 
-    const seen = new Set();
-    const scanInBackground = () => withBrowser(true, async (context, page) =>
-        await signedIn(context) && await scan(page, platform, seen));
-    if (await scanInBackground()) return;
+    if (check) {
+        const result = await withBrowser(true, async (context, page) => {
+            if (!await signedIn(context)) return 'signed-out';
+            const response = await page.goto(target.origin, { waitUntil: 'domcontentloaded', timeout: 15000 });
+            const location = new URL(page.url());
+            if (/^\/(?:login|accounts\/login|challenge|checkpoint|two_factor)\b/i.test(location.pathname) ||
+                await page.locator('input[type=password]:visible').count() || !await signedIn(context))
+                return 'signed-out';
+            return response?.ok() && location.hostname.replace(/^www\./, '') === domain ? 'signed-in' : 'unknown';
+        });
+        process.stdout.write(result + '\n');
+        return;
+    }
 
-    status(`Sign in to ${platform.label} or finish verification in the Chrome window…`);
-    await withBrowser(false, async (context, page) => {
-        await page.goto(await signedIn(context) ? url : site.login, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const signIn = () => withBrowser(false, async (context, page) => {
+        await page.goto(!login && await signedIn(context) ? url : site.login, { waitUntil: 'domcontentloaded', timeout: 45000 });
         const deadline = Date.now() + 180000;
         while (Date.now() < deadline) {
             const authPath = /^\/(?:login|accounts\/login|challenge|checkpoint|two_factor)\b/i;
@@ -146,8 +166,20 @@ async function run() {
                 await page.locator('input[type=password]:visible').count() === 0) return;
             await page.waitForTimeout(1250);
         }
-        throw new Error(`${platform.label} sign-in timed out. Start a new scan to try again.`);
+        throw new Error(`${platform.label} sign-in timed out. ${login ? 'Select Sign in' : 'Start a new scan'} to try again.`);
     });
+    if (login) {
+        await signIn();
+        return;
+    }
+
+    const seen = new Set();
+    const scanInBackground = () => withBrowser(true, async (context, page) =>
+        await signedIn(context) && await scan(page, platform, seen));
+    if (await scanInBackground()) return;
+
+    status(`Sign in to ${platform.label} or finish verification in the Chrome window…`);
+    await signIn();
     status(`Scanning ${platform.label} in the background…`);
     if (!await scanInBackground()) throw new Error(`${platform.label} still requires sign-in or verification.`);
 }

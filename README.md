@@ -1,6 +1,6 @@
 # Snatchr
 
-Snatchr is a Windows x64 tray downloader for video and audio links. It uses the .NET Framework available on current Windows installations and includes its media tools. Facebook and Instagram profile scans require Google Chrome.
+Snatchr is a Windows x64 tray downloader for video and audio links. The app also opens comment exports created by its Chrome extension. Google Chrome is required for Facebook and Instagram profile scans and for the comments sidebar.
 
 ## Install
 
@@ -31,7 +31,7 @@ Use **Previous** and **Next** to browse 100 uploads at a time. Selections carry 
 
 Fresh portable installs store their separate Chrome profiles in `%LOCALAPPDATA%\Snatchr\InstagramProfile` and `%LOCALAPPDATA%\Snatchr\FacebookProfile`. Builds run from the Snatchr workspace reuse its existing dedicated test profiles when present. Close other Chrome windows using the dedicated profile before starting a scan.
 
-Open **Settings** to clear the saved Facebook or Instagram sign-in. This clears Chrome cookies in the selected dedicated profile. The next scan for that site prompts you to sign in again.
+Open **Settings** to check the saved Facebook or Instagram sign-in. Select **Sign in** beside a signed-out site to open its dedicated Chrome profile. Settings refreshes when sign-in finishes. **Clear data** removes cookies and site storage from that site's Snatchr Chrome profile.
 
 **Start with Windows** is on by default after the first launch. It registers the extracted executable for your Windows account and opens it in the tray on sign-in. If you move the folder, launch Snatchr from its new location to refresh the startup path. Clear the checkbox before removing Snatchr if you want to remove the startup entry.
 
@@ -51,10 +51,23 @@ Run from the source folder in PowerShell. Keep the bundled tools next to the res
 
 To prepare Facebook and Instagram browsing when building from source, copy `browser-reels.cjs` into the executable's `tools` folder and install `playwright-core@1.66.0` under that folder's `node_modules`.
 
+## Comments
+
+The Chrome sidebar exports comments from **Facebook Reels**, **Instagram Reels**, **TikTok posts**, and **Reddit threads**.
+
+1. Load the [extension folder](facebook-reels-extension/) as an unpacked extension in `chrome://extensions`. See the [setup instructions](facebook-reels-extension/README.md).
+2. Open a supported post and its comments in Chrome. Click the Snatchr toolbar icon to open the sidebar and grant access to that tab.
+3. On Facebook Reels, **Load more comments** can open additional batches and visible hidden-comment controls. On Instagram, TikTok, and Reddit, use the site's own controls to load comments and expand replies.
+4. Select **Export comments**, choose **JSON**, **HTML**, or **CSV**, and select **Choose save location**.
+
+Exports preserve emoji, display time separately from comment text, and keep replies linked to their parent where the page identifies it. For JSON, open **Comments > Open comments JSON** in the Snatchr app built from this source. HTML opens in a browser, and CSV has a parent-comment ID column for spreadsheets. The export covers comments already shown on the page.
+
 ## Build the Windows installer
 
-Extract the portable ZIP into `dist` to populate the bundled tools. Rebuild the launcher, then copy the current README and scanner into `dist/Snatchr` and `dist/Snatchr/tools` respectively. Compile the installer with [Inno Setup](https://jrsoftware.org/isinfo.php).
+Extract the portable ZIP into `dist` to populate the bundled tools. Rebuild the launcher, then copy the current README into `dist/Snatchr` and `browser-reels.cjs` into `dist/Snatchr/tools`. Compile the installer with [Inno Setup](https://jrsoftware.org/isinfo.php).
 
     ISCC.exe /DAppVersion=0.1.0 installer/Snatchr.iss
 
 The installer is written to `dist/Snatchr-Setup-win-x64.exe`.
+
+The installer includes the unpacked Chrome extension folder. For a portable build, copy `facebook-reels-extension` next to `Snatchr.exe`. Build output, browser profiles, local test checkouts, and generated exports are excluded from Git.

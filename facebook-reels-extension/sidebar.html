@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Snatchr Comments</title>
+<style>
+  body { margin: 16px; font: 14px/1.45 system-ui, sans-serif; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+  form { margin-top: 12px; }
+  select { padding: 6px; margin: 0 6px; font: inherit; }
+  button { padding: 8px 12px; border: 0; border-radius: 6px; background: #0061af; color: #fff; font: inherit; }
+  button:disabled { opacity: .6; }
+</style>
+<p>Open comments and expand the replies you want to export. Automatic loading is available for Facebook Reels.</p>
+<div class="controls">
+  <button id="more" title="Facebook Reels">Load more comments</button>
+  <button id="stop" disabled>Stop</button>
+  <button id="export" aria-controls="export-options" aria-expanded="false">Export comments</button>
+</div>
+<form id="export-options" hidden>
+  <label for="format">Format</label>
+  <select id="format">
+    <option value="json">JSON</option>
+    <option value="html">HTML</option>
+    <option value="csv">CSV</option>
+  </select>
+  <button id="save" type="submit">Choose save location</button>
+</form>
+<p id="status" role="status" hidden></p>
+<script src="comment-pages.js"></script>
+<script src="export-comments.js"></script>
+<script src="sidebar.js"></script>
+</html>

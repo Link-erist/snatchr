@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Snatchr Comments",
+  "version": "0.6.0",
+  "description": "Export opened comments and replies from Facebook, Instagram, TikTok, and Reddit.",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "scripting", "sidePanel"],
+  "background": { "service_worker": "background.js" },
+  "side_panel": { "default_path": "sidebar.html" },
+  "action": { "default_title": "Open Snatchr Comments" }
+}

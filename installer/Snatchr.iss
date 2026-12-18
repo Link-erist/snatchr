@@ -30,7 +30,12 @@ Source: "..\dist\Snatchr\tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignor
 Source: "..\dist\Snatchr\tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\Snatchr\tools\*-LICENSE.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\Snatchr\tools\browser-reels.cjs"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\facebook-reels-extension\*"; DestDir: "{app}\facebook-reels-extension"; Flags: ignoreversion
 Source: "..\dist\Snatchr\tools\node_modules\playwright-core\*"; DestDir: "{app}\tools\node_modules\playwright-core"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+Type: files; Name: "{app}\tools\facebook-comments.cjs"
+Type: files; Name: "{app}\tools\facebook-comments.py"
 
 [Icons]
 Name: "{autoprograms}\Snatchr"; Filename: "{app}\Snatchr.exe"; WorkingDir: "{app}"

@@ -234,9 +234,11 @@ internal sealed class SnatchrWindow : Form
         RoundControl(footer, 9);
         AddWide(layout, footer, 4);
         var uploadView = CreateUploadView();
+        var commentsView = CreateCommentsView();
         var navigation = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 46, Padding = new Padding(22, 5, 0, 0) };
         var singleMode = new SoftButton { Text = "Single Link", AutoSize = true };
         var uploadMode = new SoftButton { Text = "Browse Uploads", AutoSize = true };
+        var commentsMode = new SoftButton { Text = "Comments", AutoSize = true };
         var settings = new SoftButton { Text = "Settings", AutoSize = true };
         StyleButton(settings, Color.White, ForeColor);
         settings.Click += delegate { ShowSessionSettings(); };
@@ -245,20 +247,24 @@ internal sealed class SnatchrWindow : Form
             Image = headerImage, Size = new Size(34, 34), SizeMode = PictureBoxSizeMode.Zoom,
             Margin = new Padding(0, 0, 12, 0), AccessibleName = "Snatchr"
         });
-        navigation.Controls.AddRange(new Control[] { singleMode, uploadMode, settings });
-        Action<bool> showUploads = show =>
+        navigation.Controls.AddRange(new Control[] { singleMode, uploadMode, commentsMode, settings });
+        Action<Control, Button> showView = (view, selected) =>
         {
-            layout.Visible = !show;
-            uploadView.Visible = show;
-            StyleButton(singleMode, show ? Color.White : Color.FromArgb(0, 97, 175), show ? ForeColor : Color.White);
-            StyleButton(uploadMode, show ? Color.FromArgb(0, 97, 175) : Color.White, show ? Color.White : ForeColor);
+            layout.Visible = view == layout;
+            uploadView.Visible = view == uploadView;
+            commentsView.Visible = view == commentsView;
+            foreach (var button in new[] { singleMode, uploadMode, commentsMode })
+                StyleButton(button, button == selected ? Color.FromArgb(0, 97, 175) : Color.White,
+                    button == selected ? Color.White : ForeColor);
         };
-        singleMode.Click += delegate { showUploads(false); };
-        uploadMode.Click += delegate { showUploads(true); };
+        singleMode.Click += delegate { showView(layout, singleMode); };
+        uploadMode.Click += delegate { showView(uploadView, uploadMode); };
+        commentsMode.Click += delegate { showView(commentsView, commentsMode); };
         Controls.Add(layout);
         Controls.Add(uploadView);
+        Controls.Add(commentsView);
         Controls.Add(navigation);
-        showUploads(false);
+        showView(layout, singleMode);
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open Snatchr", null, delegate { OpenWindow(); });
@@ -1282,53 +1288,277 @@ internal sealed class SnatchrWindow : Form
     {
         using (var dialog = new Form
         {
-            Text = "Snatchr Settings", ClientSize = new Size(400, 156), AutoScaleMode = AutoScaleMode.Font,
+            Text = "Snatchr Settings", ClientSize = new Size(440, 155), AutoScaleMode = AutoScaleMode.Font,
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
             ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, Font = Font
         })
+        using (var refreshTimer = new Timer { Interval = 45000 })
+        using (var closed = new System.Threading.CancellationTokenSource())
         {
-            var content = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), FlowDirection = FlowDirection.TopDown, WrapContents = false };
-            var explanation = new Label { Text = "Browser sign-ins", AutoSize = true, Margin = new Padding(3, 3, 3, 9) };
-            var status = new Label { AutoSize = true, MaximumSize = new Size(366, 0), Text = "Clear cookies to require sign-in on the next scan." };
-            var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
-            content.Controls.AddRange(new Control[] { explanation, actions, status });
+            var content = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 3, RowCount = 4 };
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            for (int row = 0; row < 4; row++) content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var heading = new Label { Text = "Browser sign-ins", AutoSize = true, Margin = new Padding(3, 3, 3, 9) };
+            var status = new Label { AutoSize = true, MaximumSize = new Size(400, 0), Margin = new Padding(3, 8, 3, 0) };
+            content.Controls.Add(heading, 0, 0);
+            content.SetColumnSpan(heading, 3);
+            content.Controls.Add(status, 0, 3);
+            content.SetColumnSpan(status, 3);
             dialog.Controls.Add(content);
+            var states = new Dictionary<string, Label>();
+            var buttons = new Dictionary<string, Button>();
+            var signInButtons = new Dictionary<string, Button>();
+            bool busy = false;
             bool clearing = false;
             dialog.FormClosing += delegate(object sender, FormClosingEventArgs e) { if (clearing) e.Cancel = true; };
+            dialog.FormClosed += delegate { refreshTimer.Stop(); closed.Cancel(); };
+
+            Func<string, string[], Task<string>> browser = (site, command) => RunReelsBrowserAsync(site,
+                command.Concat(new[] { "https://www." + site.ToLowerInvariant() + ".com/" }).ToArray(), closed.Token, null);
+            Action updateActions = delegate
+            {
+                bool ready = !busy && uploadScan == null;
+                foreach (var pair in buttons)
+                    pair.Value.Enabled = ready && File.Exists(Path.Combine(ReelsProfileDirectory(pair.Key), "Local State"));
+                foreach (var button in signInButtons.Values) button.Enabled = ready;
+            };
+            Func<Task> refresh = async delegate
+            {
+                if (busy) return;
+                busy = true;
+                updateActions();
+                try
+                {
+                    foreach (var pair in states)
+                    {
+                        if (closed.IsCancellationRequested) return;
+                        string site = pair.Key;
+                        var label = pair.Value;
+                        if (!File.Exists(Path.Combine(ReelsProfileDirectory(site), "Local State")))
+                        {
+                            label.Text = site + " · Signed out";
+                            signInButtons[site].Visible = true;
+                            continue;
+                        }
+                        if (uploadScan != null)
+                        {
+                            label.Text = site + " · Check paused";
+                            continue;
+                        }
+                        label.Text = site + " · Checking…";
+                        try
+                        {
+                            string state = (await browser(site, new[] { "--check-session" })).Trim();
+                            if (closed.IsCancellationRequested) return;
+                            label.Text = site + (state == "signed-in" ? " · Signed in" :
+                                state == "signed-out" ? " · Signed out" : " · Status unavailable");
+                            signInButtons[site].Visible = state != "signed-in";
+                        }
+                        catch (Exception)
+                        {
+                            if (closed.IsCancellationRequested) return;
+                            label.Text = site + " · Status unavailable";
+                            signInButtons[site].Visible = true;
+                        }
+                    }
+                }
+                finally
+                {
+                    busy = false;
+                    if (!closed.IsCancellationRequested) updateActions();
+                }
+            };
+
+            int siteRow = 1;
             foreach (string site in new[] { "Facebook", "Instagram" })
             {
-                var clear = new SoftButton { Text = "Clear " + site + " sign-in", AutoSize = true };
+                var state = new Label { Text = site + " · Checking…", AutoSize = true, Anchor = AnchorStyles.Left };
+                var signIn = new SoftButton { Text = "Sign in", AccessibleName = "Sign in to " + site, AutoSize = true, Enabled = false };
+                var clear = new SoftButton { Text = "Clear data", AccessibleName = "Clear " + site + " data", AutoSize = true, Enabled = false };
+                StyleButton(signIn, Color.FromArgb(0, 97, 175), Color.White);
                 StyleButton(clear, Color.White, ForeColor);
-                actions.Controls.Add(clear);
-                clear.Click += async delegate
+                content.Controls.Add(state, 0, siteRow);
+                content.Controls.Add(signIn, 1, siteRow);
+                content.Controls.Add(clear, 2, siteRow++);
+                states.Add(site, state);
+                buttons.Add(site, clear);
+                signInButtons.Add(site, signIn);
+                signIn.Click += async delegate
                 {
-                    if (uploadScan != null)
-                    {
-                        status.Text = "Stop the current scan before clearing a sign-in.";
-                        return;
-                    }
-                    if (MessageBox.Show(dialog, "Clear the saved " + site + " sign-in from Snatchr's Chrome profile?",
-                        "Clear sign-in", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-                    clearing = true;
-                    actions.Enabled = false;
-                    status.Text = "Clearing " + site + " cookies…";
+                    if (busy || uploadScan != null) return;
+                    busy = true;
+                    updateActions();
+                    status.Text = "Finish signing in to " + site + " in Chrome.";
                     try
                     {
-                        if (Directory.Exists(ReelsProfileDirectory(site)))
-                            await RunReelsBrowserAsync(site, new[] { "--clear-session", "https://www." + site.ToLowerInvariant() + ".com/" },
-                                System.Threading.CancellationToken.None, null);
-                        status.Text = site + " sign-in cleared. Scan again to sign in.";
+                        await browser(site, new[] { "--sign-in" });
+                        if (!closed.IsCancellationRequested) status.Text = "";
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!closed.IsCancellationRequested) status.Text = ex.Message;
+                    }
+                    finally { busy = false; }
+                    if (!closed.IsCancellationRequested) await refresh();
+                };
+                clear.Click += async delegate
+                {
+                    if (busy || uploadScan != null) return;
+                    if (MessageBox.Show(dialog, "Remove " + site + " cookies and site storage from Snatchr’s Chrome profile?",
+                        "Clear browser data", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    busy = clearing = true;
+                    updateActions();
+                    status.Text = "Clearing " + site + " data…";
+                    try
+                    {
+                        await browser(site, new[] { "--clear-session" });
+                        state.Text = site + " · Signed out";
+                        signIn.Visible = true;
+                        status.Text = site + " data cleared.";
                     }
                     catch (Exception e) { status.Text = e.Message; }
                     finally
                     {
-                        clearing = false;
-                        actions.Enabled = true;
+                        busy = clearing = false;
+                        updateActions();
                     }
                 };
             }
+            dialog.Shown += async delegate { refreshTimer.Start(); await refresh(); };
+            refreshTimer.Tick += async delegate { await refresh(); };
             dialog.ShowDialog(this);
         }
+    }
+
+    private Control CreateCommentsView()
+    {
+        var view = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 12, 22, 16), ColumnCount = 1, RowCount = 3 };
+        view.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        view.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        view.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var import = new SoftButton { Text = "Open comments JSON", AutoSize = true };
+        StyleButton(import, Color.FromArgb(0, 97, 175), Color.White);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+        actions.Controls.Add(import);
+        view.Controls.Add(actions, 0, 0);
+        var results = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true };
+        results.Columns.Add("Author", 140);
+        results.Columns.Add("Comment", 425);
+        results.Columns.Add("Reactions", 90);
+        view.Controls.Add(WrapList(results), 0, 1);
+        var status = new Label
+        {
+            Text = "Export opened comments with the Snatchr Chrome extension, then open the JSON file here.",
+            Dock = DockStyle.Fill, AutoSize = true, MaximumSize = new Size(740, 0)
+        };
+        view.Controls.Add(status, 0, 2);
+        Action<FacebookComments> showResults = data =>
+        {
+            results.BeginUpdate();
+            try
+            {
+                results.Items.Clear();
+                foreach (var post in data.posts)
+                foreach (var comment in post.comments ?? new FacebookComment[0])
+                {
+                    var pending = new Stack<KeyValuePair<FacebookComment, int>>();
+                    pending.Push(new KeyValuePair<FacebookComment, int>(comment, 0));
+                    while (pending.Count > 0)
+                    {
+                        var item = pending.Pop();
+                        string indent = item.Value == 0 ? "" : new string(' ', item.Value * 4) + "↳ ";
+                        results.Items.Add(FacebookCommentRow(item.Key, indent));
+                        var replies = item.Key.replies ?? new FacebookComment[0];
+                        for (int i = replies.Length - 1; i >= 0; i--)
+                            pending.Push(new KeyValuePair<FacebookComment, int>(replies[i], item.Value + 1));
+                    }
+                }
+            }
+            finally { results.EndUpdate(); }
+            var issues = data.posts.SelectMany(post => (post.partial_errors ?? new string[0])
+                .Concat(String.IsNullOrWhiteSpace(post.error) ? new string[0] : new[] { post.error })).ToArray();
+            int comments = data.posts.Sum(post => (post.comments ?? new FacebookComment[0]).Length);
+            string count = comments + " comments and " + (results.Items.Count - comments) + " replies loaded.";
+            if (data.fetch_retries.HasValue) count += " Retries: " + data.fetch_retries.Value + ".";
+            status.Text = !String.IsNullOrWhiteSpace(data.fetch_notice) ? count + "\n" + data.fetch_notice
+                : issues.Length == 0 ? count
+                : count + " Reported issues (" + issues.Length + ")\n" + issues[0];
+        };
+        import.Click += async delegate
+        {
+            using (var dialog = new OpenFileDialog { Filter = "Comments (*.json)|*.json" })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                import.Enabled = false;
+                try
+                {
+                    var data = await Task.Run(() => ReadFacebookComments(dialog.FileName));
+                    if (!view.IsDisposed) showResults(data);
+                }
+                catch (Exception ex)
+                {
+                    if (!view.IsDisposed) status.Text = "Could not open comments. " + ex.Message;
+                }
+                finally
+                {
+                    if (!view.IsDisposed) import.Enabled = true;
+                }
+            }
+        };
+        return view;
+    }
+
+    private sealed class FacebookComments
+    {
+        public FacebookCommentPost[] posts { get; set; }
+        public int? fetch_retries { get; set; }
+        public string fetch_notice { get; set; }
+    }
+
+    private sealed class FacebookCommentPost
+    {
+        public FacebookComment[] comments { get; set; }
+        public string error { get; set; }
+        public string[] partial_errors { get; set; }
+    }
+
+    private sealed class FacebookComment
+    {
+        public string comment_id { get; set; }
+        public string author { get; set; }
+        public string text { get; set; }
+        public int reaction_count { get; set; }
+        public FacebookComment[] replies { get; set; }
+    }
+
+    private static FacebookComments ReadFacebookComments(string path)
+    {
+        const int maxBytes = 32 * 1024 * 1024;
+        using (var file = File.OpenRead(path))
+        using (var reader = new StreamReader(file))
+        {
+            if (file.Length > maxBytes) throw new InvalidDataException("The result exceeds 32 MB.");
+            var serializer = new JavaScriptSerializer { MaxJsonLength = maxBytes };
+            var data = serializer.Deserialize<FacebookComments>(reader.ReadToEnd());
+            if (data == null || data.posts == null || data.posts.Any(post => post == null))
+                throw new InvalidDataException("Expected a comments export with a posts array.");
+            var comments = new Stack<FacebookComment>(data.posts.SelectMany(post => post.comments ?? new FacebookComment[0]));
+            while (comments.Count > 0)
+            {
+                var comment = comments.Pop();
+                if (comment == null) throw new InvalidDataException("The export contains an empty comment entry.");
+                foreach (var reply in comment.replies ?? new FacebookComment[0]) comments.Push(reply);
+            }
+            return data;
+        }
+    }
+
+    private static ListViewItem FacebookCommentRow(FacebookComment item, string indent)
+    {
+        return new ListViewItem(new[] { indent + (item.author ?? ""), item.text ?? "",
+            item.reaction_count.ToString(CultureInfo.InvariantCulture) });
     }
 
     private static Task<string> RunReelsBrowserAsync(string site, string[] command, System.Threading.CancellationToken cancellation, Action<string> receive)
