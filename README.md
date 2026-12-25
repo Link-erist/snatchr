@@ -1,6 +1,6 @@
 # Snatchr
 
-Snatchr is a Windows x64 tray downloader for video and audio links. The app also opens comment exports created by its Chrome extension. Google Chrome is required for Facebook and Instagram profile scans and for the comments sidebar.
+Snatchr is a Windows x64 tray downloader for video and audio links. Google Chrome is required for Facebook and Instagram profile scans and for the comments sidebar.
 
 ## Install
 
@@ -13,17 +13,17 @@ Get the installer or portable ZIP from [GitHub Releases](https://github.com/Link
 
 1. Paste a URL into the field beside the logo. Snatchr starts checking automatically and shows the available MP4 quality buttons and MP3 when available. If detection fails, the message explains the error and offers **Retry**.
 2. Pick a resolution or MP3 and check its estimated size in the preview, when available. Then choose a destination. Snatchr remembers your last folder across launches.
-3. Select **Download** to start immediately or go next after the active file. Select **Add to Queue** to hold an item for a later **Download All**. Each item keeps the folder selected when you added it.
-4. **Download All** schedules the waiting items present when you click it. Any items you add to Queue afterward wait for another click. Select one or more Queue rows to reveal the download and remove icons. The download icon runs those items next and the remove icon or Delete key removes them before they start. Downloads run one at a time and move to **Downloads** when they start. Select the active item to cancel it or a completed item to open its saved folder.
+3. Select **Download** to start immediately or take the next available slot. Select **Add to Queue** to hold an item for a later **Download All**. Each item keeps the folder selected when you added it.
+4. **Download All** schedules the waiting items present when you click it. Any items you add to Queue afterward wait for another click. Select one or more Queue rows to reveal the download and remove icons. The download icon runs those items next and the remove icon or Delete key removes them before they start. Jobs move to **Downloads** when they start. Use the Action column to cancel a job, retry a failed or canceled job, or open a completed file’s folder. **Clear completed** removes only successful rows from history and leaves all files on disk.
 5. Close the window to hide it in the tray. Both lists stay visible when you reopen Snatchr and clear on **Exit**. Drag by the title bar or use Minimize.
 
 MP4 starts at 720p when the source offers it. The quality buttons show the source resolutions at or above 720p, or a labeled best available option for sources below 720p. For vertical video, Snatchr uses the shorter side as the quality label. MP3 is available when the source reports audio.
 
-The queue runs one download at a time and lives in memory. Hover over a failed row for its error. Site availability depends on yt-dlp extraction and the specific URL. Use individual media links from YouTube, Facebook, Instagram, X, Reddit, TikTok, and other supported sites.
+The in-memory queue defaults to five concurrent downloads. Choose 5 to 10 in **Settings** and click **Apply**. Reducing the limit lets running downloads finish. Identical links in the same destination run sequentially. Hover over a failed row for its error. Site availability depends on yt-dlp extraction and the specific URL. Use individual media links from YouTube, Facebook, Instagram, X, Reddit, TikTok, and other supported sites.
 
 ## Browse Uploads
 
-Switch to **Browse Uploads**, paste a YouTube channel, TikTok profile, or Instagram profile URL, and select **Scan uploads**. Snatchr updates the list in batches. You can stop the scan and keep the results already found. If the scanner fails, **Details** shows the error. Dates and durations appear when the site provides them during the scan.
+Switch to **Browse Uploads**, paste a YouTube channel, TikTok profile, or Instagram profile URL, and select **Scan uploads**. Snatchr updates the list in batches. You can stop the scan and keep the results already found. If the scanner fails, **Details** shows the error. During scanning, Snatchr looks up missing upload dates in the background with up to four concurrent requests. Successful lookups are reused until exit. Duration appears only when available from the scan or date lookup. **Stop dates** stops these extra requests. Some sites may withhold dates. Sort by newest, oldest or scan order. Check **From** or **To** to filter by inclusive dates. Filtering excludes undated rows and clears selections outside the range. **Reset dates** restores the full list.
 
 Use **Previous** and **Next** to browse 100 uploads at a time. Selections carry across pages. **Select all** checks the uploads found so far. Pick a format and use **Add to Queue** or **Download Selected**. The 720p and 1080p options are preferences. The downloader chooses the closest available quality if needed. Switch back to **Single Link** to see the queue, view download progress, or change the destination.
 
@@ -34,6 +34,10 @@ Fresh portable installs store their separate Chrome profiles in `%LOCALAPPDATA%\
 Open **Settings** to check the saved Facebook or Instagram sign-in. Select **Sign in** beside a signed-out site to open its dedicated Chrome profile. Settings refreshes when sign-in finishes. **Clear data** removes cookies and site storage from that site's Snatchr Chrome profile.
 
 **Start with Windows** is on by default after the first launch. It registers the extracted executable for your Windows account and opens it in the tray on sign-in. If you move the folder, launch Snatchr from its new location to refresh the startup path. Clear the checkbox before removing Snatchr if you want to remove the startup entry.
+
+## Offline tests
+
+Run `.\tests\downloads.ps1` from the project root in PowerShell. It compiles an isolated Windows Forms test app with a simulated download engine and temporary settings.
 
 ## Bundled tools
 
@@ -60,7 +64,7 @@ The Chrome sidebar exports comments from **Facebook Reels**, **Instagram Reels**
 3. On Facebook Reels, **Load more comments** can open additional batches and visible hidden-comment controls. On Instagram, TikTok, and Reddit, use the site's own controls to load comments and expand replies.
 4. Select **Export comments**, choose **JSON**, **HTML**, or **CSV**, and select **Choose save location**.
 
-Exports preserve emoji, display time separately from comment text, and keep replies linked to their parent where the page identifies it. For JSON, open **Comments > Open comments JSON** in the Snatchr app built from this source. HTML opens in a browser, and CSV has a parent-comment ID column for spreadsheets. The export covers comments already shown on the page.
+Exports preserve emoji, display time separately from comment text, and keep replies linked to their parent where the page identifies it. Use the extension for comments. Open JSON in a JSON viewer. HTML opens in a browser, and CSV has a parent-comment ID column for spreadsheets. The export covers comments already shown on the page.
 
 ## Build the Windows installer
 

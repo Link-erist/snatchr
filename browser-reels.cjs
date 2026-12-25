@@ -38,7 +38,11 @@ async function scan(page, platform, seen) {
                     code = match[2];
                 }
                 const description = anchor.querySelector('img')?.alt?.trim() || anchor.getAttribute('aria-label')?.trim();
-                reels.push({ code, description: description?.slice(0, 180) });
+                const stamp = anchor.querySelector('time[datetime]')?.getAttribute('datetime');
+                const upload_date = stamp?.match(/^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T|$)/)?.[1]?.replaceAll('-', '');
+                const duration = anchor.querySelector('video')?.duration;
+                reels.push({ code, description: description?.slice(0, 180), upload_date,
+                    duration: Number.isFinite(duration) && duration > 0 ? duration : undefined });
             }
             const tabMatches = pageId
                 ? (current.searchParams.get('id') === pageId || currentPath.split('/').includes(pageId)) &&
@@ -64,12 +68,12 @@ async function scan(page, platform, seen) {
         if (!state.tabMatches) throw new Error(`${platform.label} redirected away from the requested Reels tab.`);
 
         const previousCount = seen.size;
-        for (const { code, description } of state.reels) {
+        for (const { code, description, upload_date, duration } of state.reels) {
             const usableTitle = description && !/^(?:reel(?: tile)?(?: preview)?|video(?: preview)?|play(?: reel| video)?|thumbnail)[.!]?$/i.test(description);
             if (seen.has(code)) continue;
             seen.add(code);
             process.stdout.write(JSON.stringify({
-                id: code,
+                id: code, upload_date, duration,
                 title: usableTitle ? description : `#${seen.size}`,
                 url: `https://www.${platform.domain}/reel/${code}/`
             }) + '\n');

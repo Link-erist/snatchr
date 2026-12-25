@@ -58,8 +58,10 @@ internal sealed class SnatchrWindow : Form
     private readonly Button removeSelected = new SoftButton { Symbol = ButtonSymbol.Remove, HoverInk = Color.FromArgb(171, 36, 47), AccessibleName = "Remove selected", Size = new Size(34, 32), Visible = false };
     private readonly Button cancelDownload = new SoftButton { Symbol = ButtonSymbol.Stop, AccessibleName = "Cancel download", Size = new Size(34, 32), Visible = false };
     private readonly Button openFolder = new SoftButton { Symbol = ButtonSymbol.Folder, AccessibleName = "Open download folder", Size = new Size(34, 32), Visible = false };
-    private Download activeDownload;
-    private System.Threading.CancellationTokenSource activeCancellation;
+    private readonly HashSet<Download> running = new HashSet<Download>();
+    private int maxDownloads = 5;
+    private readonly Button clearDone = new SoftButton { Text = "Clear completed", AutoSize = true, Enabled = false };
+    private readonly Button removeHistory = new SoftButton { Text = "Remove", AutoSize = true, Visible = false };
     private readonly Label downloadsHeading = FieldLabel("Downloads");
     private readonly Button download = new SoftButton { Text = "Download", Symbol = ButtonSymbol.Download, AutoSize = true, Enabled = false };
     private readonly Label source = new Label { Dock = DockStyle.Fill, AutoEllipsis = true };
@@ -76,7 +78,7 @@ internal sealed class SnatchrWindow : Form
         Dock = DockStyle.Fill, AutoEllipsis = true, Height = 36, TextAlign = ContentAlignment.MiddleLeft
     };
     private readonly ListView list = CreateJobList();
-    private readonly ListView downloads = CreateJobList();
+    private readonly ListView downloads = CreateJobList(true);
     private readonly Queue<Download> pending = new Queue<Download>();
     private readonly Queue<Download> scheduled = new Queue<Download>();
     private readonly Queue<Download> next = new Queue<Download>();
@@ -87,7 +89,7 @@ internal sealed class SnatchrWindow : Form
     private readonly bool startHidden;
     private bool firstShow = true;
     private bool quitting;
-    private bool downloading;
+
     private Media media;
     private readonly TextBox profile = new TextBox { Dock = DockStyle.Fill, AccessibleName = "Profile URL" };
     private readonly Label scanStatus = new Label { Text = "YouTube · TikTok · Instagram Reels · Facebook Reels", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
@@ -100,6 +102,15 @@ internal sealed class SnatchrWindow : Form
         BorderStyle = BorderStyle.None, ShowItemToolTips = true, HideSelection = false
     };
     private readonly CheckBox selectUploads = new CheckBox { Text = "Select all", AutoSize = true };
+    private readonly List<ListViewItem> allUploads = new List<ListViewItem>();
+    private readonly DateTimePicker fromDate = DateFilter("From");
+    private readonly DateTimePicker toDate = DateFilter("To");
+    private readonly ComboBox dateOrder = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130, AccessibleName = "Upload order" };
+    private readonly Label dateStatus = FieldLabel("");
+    private readonly Button stopDates = new Button { Text = "Stop dates", AutoSize = true, Visible = false };
+    private System.Threading.CancellationTokenSource dateRequest;
+    private readonly Dictionary<string, Tuple<DateTime, string>> knownDates = new Dictionary<string, Tuple<DateTime, string>>();
+    private bool hasDuration;
     private const int UploadPageSize = 100;
     private readonly List<ListViewItem> uploadRows = new List<ListViewItem>();
     private readonly HashSet<ListViewItem> checkedUploads = new HashSet<ListViewItem>();
@@ -124,10 +135,11 @@ internal sealed class SnatchrWindow : Form
         Font = new Font("Segoe UI", 10);
         BackColor = Color.FromArgb(245, 247, 251);
         ForeColor = Color.FromArgb(20, 32, 54);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.Sizable;
+        MaximizeBox = true;
         MinimizeBox = true;
-        ClientSize = new Size(800, 590);
+        MinimumSize = new Size(810, 620);
+        ClientSize = new Size(960, Math.Min(790, Screen.PrimaryScreen.WorkingArea.Height - 55));
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
 
@@ -136,7 +148,7 @@ internal sealed class SnatchrWindow : Form
         StyleButton(downloadAll, Color.FromArgb(0, 97, 175), Color.White);
         downloadAll.MinimumSize = new Size(0, 36);
         var browse = new SoftButton { Text = "Browse…", AutoSize = true };
-        foreach (var action in new[] { startSelected, removeSelected, cancelDownload, openFolder })
+        foreach (var action in new[] { startSelected, removeSelected, cancelDownload, openFolder, clearDone, removeHistory })
             StyleButton(action, Color.FromArgb(232, 238, 246), Color.FromArgb(33, 54, 80));
         details.SetToolTip(cancelDownload, "Cancel download");
         details.SetToolTip(openFolder, "Open download folder");
@@ -213,16 +225,38 @@ internal sealed class SnatchrWindow : Form
         layout.Controls.Add(folderFrame, 0, 2);
         layout.Controls.Add(browse, 1, 2);
 
-        var lists = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
-        lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        var lists = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
+        lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         lists.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        lists.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        lists.Controls.Add(CreateListHeader(queueHeading, removeSelected, startSelected), 0, 0);
-        lists.Controls.Add(CreateListHeader(downloadsHeading, cancelDownload, openFolder), 1, 0);
+        lists.RowStyles.Add(new RowStyle(SizeType.Percent, 65));
+        lists.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        lists.RowStyles.Add(new RowStyle(SizeType.Percent, 35));
+        lists.Controls.Add(CreateListHeader(downloadsHeading, clearDone, removeHistory, cancelDownload, openFolder), 0, 0);
+        lists.Controls.Add(WrapList(downloads), 0, 1);
+        lists.Controls.Add(CreateListHeader(queueHeading, removeSelected, startSelected), 0, 2);
+        lists.Controls.Add(WrapList(list), 0, 3);
         downloads.MultiSelect = false;
-        lists.Controls.Add(WrapList(list), 0, 1);
-        lists.Controls.Add(WrapList(downloads), 1, 1);
+        downloads.MouseClick += delegate(object sender, MouseEventArgs e)
+        {
+            var hit = downloads.HitTest(e.Location);
+            if (e.Button == MouseButtons.Left && hit.Item != null && hit.SubItem == hit.Item.SubItems[5])
+                InvokeDownloadAction((Download)hit.Item.Tag);
+        };
+        downloads.KeyDown += delegate(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter && SelectedDownload() != null)
+            {
+                e.SuppressKeyPress = true;
+                InvokeDownloadAction(SelectedDownload());
+            }
+        };
+        clearDone.Click += delegate { ClearCompleted(); };
+        removeHistory.Click += delegate
+        {
+            var job = SelectedDownload();
+            if (job != null && !running.Contains(job) && !job.Completed) job.Row.Remove();
+            UpdateJobs();
+        };
         AddWide(layout, lists, 3);
         var footer = new TableLayoutPanel { Dock = DockStyle.Fill, Height = 47, BackColor = Color.FromArgb(235, 241, 248), ColumnCount = 2 };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -234,11 +268,9 @@ internal sealed class SnatchrWindow : Form
         RoundControl(footer, 9);
         AddWide(layout, footer, 4);
         var uploadView = CreateUploadView();
-        var commentsView = CreateCommentsView();
         var navigation = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 46, Padding = new Padding(22, 5, 0, 0) };
         var singleMode = new SoftButton { Text = "Single Link", AutoSize = true };
         var uploadMode = new SoftButton { Text = "Browse Uploads", AutoSize = true };
-        var commentsMode = new SoftButton { Text = "Comments", AutoSize = true };
         var settings = new SoftButton { Text = "Settings", AutoSize = true };
         StyleButton(settings, Color.White, ForeColor);
         settings.Click += delegate { ShowSessionSettings(); };
@@ -247,22 +279,19 @@ internal sealed class SnatchrWindow : Form
             Image = headerImage, Size = new Size(34, 34), SizeMode = PictureBoxSizeMode.Zoom,
             Margin = new Padding(0, 0, 12, 0), AccessibleName = "Snatchr"
         });
-        navigation.Controls.AddRange(new Control[] { singleMode, uploadMode, commentsMode, settings });
+        navigation.Controls.AddRange(new Control[] { singleMode, uploadMode, settings });
         Action<Control, Button> showView = (view, selected) =>
         {
             layout.Visible = view == layout;
             uploadView.Visible = view == uploadView;
-            commentsView.Visible = view == commentsView;
-            foreach (var button in new[] { singleMode, uploadMode, commentsMode })
+            foreach (var button in new[] { singleMode, uploadMode })
                 StyleButton(button, button == selected ? Color.FromArgb(0, 97, 175) : Color.White,
                     button == selected ? Color.White : ForeColor);
         };
         singleMode.Click += delegate { showView(layout, singleMode); };
         uploadMode.Click += delegate { showView(uploadView, uploadMode); };
-        commentsMode.Click += delegate { showView(commentsView, commentsMode); };
         Controls.Add(layout);
         Controls.Add(uploadView);
-        Controls.Add(commentsView);
         Controls.Add(navigation);
         showView(layout, singleMode);
 
@@ -277,6 +306,10 @@ internal sealed class SnatchrWindow : Form
         var saved = File.Exists(Settings) ? File.ReadAllLines(Settings) : new string[0];
         startup.Checked = saved.Length < 1 || saved[0] == "true";
         if (saved.Length >= 2 && !String.IsNullOrWhiteSpace(saved[1])) savedFolder = saved[1];
+        int savedLimit;
+        if (saved.Length > 2 && int.TryParse(saved[2], out savedLimit) && savedLimit >= 5 && savedLimit <= 10)
+            maxDownloads = savedLimit;
+        UpdateJobs();
         folder.Text = savedFolder;
         startup.CheckedChanged += delegate { SaveSettings(); RegisterStartup(); };
         if (!startHidden) RegisterStartup();
@@ -288,20 +321,20 @@ internal sealed class SnatchrWindow : Form
             await InspectAsync();
         };
         retry.LinkClicked += async delegate { await InspectAsync(); };
-        add.Click += async delegate { await SubmitAsync(false); };
-        download.Click += async delegate { await SubmitAsync(true); };
-        downloadAll.Click += async delegate { await DownloadAllAsync(); };
+        add.Click += delegate { Submit(false); };
+        download.Click += delegate { Submit(true); };
+        downloadAll.Click += delegate { DownloadAll(); };
         list.SelectedIndexChanged += delegate { UpdateQueueActions(); };
         downloads.SelectedIndexChanged += delegate { UpdateDownloadActions(); };
         cancelDownload.Click += delegate { CancelSelectedDownload(); };
         openFolder.Click += delegate { OpenSelectedFolder(); };
-        startSelected.Click += async delegate { await ApplySelectionAsync(true); };
-        removeSelected.Click += async delegate { await ApplySelectionAsync(false); };
-        list.KeyDown += async delegate(object sender, KeyEventArgs e)
+        startSelected.Click += delegate { ApplySelection(true); };
+        removeSelected.Click += delegate { ApplySelection(false); };
+        list.KeyDown += delegate(object sender, KeyEventArgs e)
         {
             if (e.KeyCode != Keys.Delete || list.SelectedItems.Count == 0) return;
             e.SuppressKeyPress = true;
-            await ApplySelectionAsync(false);
+            ApplySelection(false);
         };
         browse.Click += delegate
         {
@@ -324,6 +357,7 @@ internal sealed class SnatchrWindow : Form
         };
         FormClosed += delegate
         {
+            if (dateRequest != null) dateRequest.Cancel();
             detectDelay.Dispose();
             if (detection != null) detection.Cancel();
             ReplaceThumbnail(null);
@@ -645,7 +679,7 @@ internal sealed class SnatchrWindow : Form
 
     private void ExitApp()
     {
-        if (downloading)
+        if (running.Count > 0)
         {
             OpenWindow();
             status.Text = "Wait for the queue to finish before exiting.";
@@ -672,7 +706,7 @@ internal sealed class SnatchrWindow : Form
 
     private void SaveSettings()
     {
-        try { File.WriteAllLines(Settings, new[] { startup.Checked ? "true" : "false", savedFolder }); }
+        try { File.WriteAllLines(Settings, new[] { startup.Checked ? "true" : "false", savedFolder, maxDownloads.ToString(CultureInfo.InvariantCulture) }); }
         catch (Exception e) { status.Text = "Could not save settings. " + e.Message; }
     }
 
@@ -866,7 +900,7 @@ internal sealed class SnatchrWindow : Form
         return header;
     }
 
-    private static ListView CreateJobList()
+    private static ListView CreateJobList(bool history = false)
     {
         var view = new ListView
         {
@@ -876,45 +910,37 @@ internal sealed class SnatchrWindow : Form
         view.Columns.Add("Title", 162);
         view.Columns.Add("Format", 89);
         view.Columns.Add("Status", 83);
-        var minimumWidths = new[] { 104, 82, 76 };
-        Func<int, int, int> limitWidth = (index, requested) =>
+        if (history)
         {
-            int others = view.Columns.Cast<ColumnHeader>()
-                .Where(column => column.Index != index)
-                .Sum(column => Math.Max(column.Width, minimumWidths[column.Index]));
-            int available = view.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - others;
-            return Math.Max(minimumWidths[index], Math.Min(requested, available));
-        };
-        view.ColumnWidthChanging += delegate(object sender, ColumnWidthChangingEventArgs e)
-        {
-            if (e.NewWidth < 0) return;
-            int limited = limitWidth(e.ColumnIndex, e.NewWidth);
-            if (limited == e.NewWidth) return;
-            e.Cancel = true;
-            e.NewWidth = limited;
-        };
-
-        bool correcting = false;
-        bool correctionPending = false;
-        view.ColumnWidthChanged += delegate
-        {
-            if (correcting || correctionPending || !view.IsHandleCreated) return;
-            correctionPending = true;
-            view.BeginInvoke((MethodInvoker)delegate
+            view.Columns[2].Text = "Progress";
+            view.Columns.Add("Speed");
+            view.Columns.Add("Remaining");
+            view.Columns.Add("Action");
+            view.OwnerDraw = true;
+            view.DrawColumnHeader += (sender, e) => e.DrawDefault = true;
+            view.DrawSubItem += delegate(object sender, DrawListViewSubItemEventArgs e)
             {
-                correctionPending = false;
-                if (view.IsDisposed) return;
-                correcting = true;
-                try
+                double percent;
+                if (e.ColumnIndex != 2 || !Double.TryParse(e.SubItem.Text.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out percent)
+                    || !e.SubItem.Text.EndsWith("%"))
                 {
-                    foreach (ColumnHeader column in view.Columns)
-                    {
-                        int limited = limitWidth(column.Index, column.Width);
-                        if (column.Width != limited) column.Width = limited;
-                    }
+                    e.DrawDefault = true;
+                    return;
                 }
-                finally { correcting = false; }
-            });
+                e.DrawBackground();
+                var bar = Rectangle.Inflate(e.Bounds, -5, -3);
+                bar.Width = (int)(bar.Width * Math.Min(100, Math.Max(0, percent)) / 100);
+                if (bar.Width > 0) e.Graphics.FillRectangle(Brushes.LightSkyBlue, bar);
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, view.Font, e.Bounds, Color.MidnightBlue,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            };
+        }
+        view.Resize += delegate
+        {
+            int width = view.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 4;
+            if (width < 300) return;
+            int[] shares = history ? new[] { 30, 15, 16, 15, 13, 11 } : new[] { 55, 25, 20 };
+            for (int i = 0; i < shares.Length; i++) view.Columns[i].Width = width * shares[i] / 100;
         };
         return view;
     }
@@ -927,7 +953,8 @@ internal sealed class SnatchrWindow : Form
     private void UpdateJobs()
     {
         queueHeading.Text = "Queue (" + list.Items.Count + ")";
-        downloadsHeading.Text = "Downloads (" + downloads.Items.Count + ")";
+        UpdateHeading();
+        UpdateDownloadActions();
         downloadAll.Enabled = pending.Count > 0;
         UpdateQueueActions();
     }
@@ -942,20 +969,56 @@ internal sealed class SnatchrWindow : Form
         return downloads.SelectedItems.Count == 1 ? downloads.SelectedItems[0].Tag as Download : null;
     }
 
+    private void UpdateHeading()
+    {
+        downloadsHeading.Text = "Downloads  ·  " + running.Count + " of " + maxDownloads + " active  ·  "
+            + (running.Sum(j => j.Speed) / 1048576).ToString("0.0") + " MiB/s";
+    }
+
+    private void ClearCompleted()
+    {
+        downloads.BeginUpdate();
+        try
+        {
+            foreach (var row in downloads.Items.Cast<ListViewItem>().Where(r => ((Download)r.Tag).Completed).ToArray())
+                row.Remove();
+        }
+        finally { downloads.EndUpdate(); }
+        clearDone.Enabled = false;
+        UpdateJobs();
+    }
+
     private void UpdateDownloadActions()
     {
         var job = SelectedDownload();
-        cancelDownload.Visible = job != null && job == activeDownload;
-        cancelDownload.Enabled = activeCancellation != null && !activeCancellation.IsCancellationRequested;
+        cancelDownload.Visible = job != null && running.Contains(job);
+        cancelDownload.Enabled = job != null && job.Cancel != null && !job.Cancel.IsCancellationRequested;
         openFolder.Visible = job != null && job.Completed;
+        removeHistory.Visible = job != null && !running.Contains(job) && !job.Completed;
+    }
+
+    private void InvokeDownloadAction(Download job)
+    {
+        if (job.Completed) OpenSelectedFolder();
+        else if (running.Contains(job)) CancelSelectedDownload();
+        else
+        {
+            job.Row.Remove();
+            job.Row.SubItems[2].Text = "Up next";
+            job.Row.ToolTipText = job.Media.Title;
+            job.Row.SubItems[5].Text = "";
+            list.Items.Add(job.Row);
+            next.Enqueue(job);
+            StartAvailable();
+        }
     }
 
     private void CancelSelectedDownload()
     {
         var job = SelectedDownload();
-        if (job == null || job != activeDownload || activeCancellation == null || activeCancellation.IsCancellationRequested) return;
+        if (job == null || job.Cancel == null || job.Cancel.IsCancellationRequested) return;
         job.Row.SubItems[2].Text = "Canceling…";
-        activeCancellation.Cancel();
+        job.Cancel.Cancel();
         UpdateDownloadActions();
     }
 
@@ -971,7 +1034,7 @@ internal sealed class SnatchrWindow : Form
         catch (Exception e) { SetStatus(e.Message, false); }
     }
 
-    private async Task ApplySelectionAsync(bool start)
+    private void ApplySelection(bool start)
     {
         var jobs = list.SelectedItems.Cast<ListViewItem>().Select(row => (Download)row.Tag).ToArray();
         if (jobs.Length == 0) return;
@@ -990,7 +1053,7 @@ internal sealed class SnatchrWindow : Form
         }
         UpdateJobs();
         list.Focus();
-        if (start) await RunDownloadsAsync();
+        if (start) StartAvailable();
     }
 
     private static void RemoveJobs(Queue<Download> queue, HashSet<Download> selected)
@@ -1005,11 +1068,12 @@ internal sealed class SnatchrWindow : Form
 
     private Control CreateUploadView()
     {
-        var view = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 6, 22, 14), ColumnCount = 1, RowCount = 5 };
+        var view = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 6, 22, 14), ColumnCount = 1, RowCount = 6 };
         view.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         view.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
         view.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
-        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 31));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         view.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         view.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
         var search = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
@@ -1035,13 +1099,26 @@ internal sealed class SnatchrWindow : Form
         var paging = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
         paging.Controls.AddRange(new Control[] { selectUploads, previousUploads, uploadPageLabel, nextUploads });
         selectUploads.Margin = new Padding(3, 5, 12, 0);
-        view.Controls.Add(paging, 0, 2);
+        var filters = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        dateOrder.Items.AddRange(new object[] { "Newest first", "Oldest first", "Scan order" });
+        dateOrder.SelectedIndex = 0;
+        var reset = new Button { Text = "Reset dates", AutoSize = true };
+        filters.Controls.AddRange(new Control[] { FieldLabel("From"), fromDate, FieldLabel("To"), toDate, dateOrder, reset });
+        paging.Controls.AddRange(new Control[] { dateStatus, stopDates });
+        view.Controls.Add(filters, 0, 2);
+        view.Controls.Add(paging, 0, 3);
+        fromDate.ValueChanged += delegate { FilterUploads(true); };
+        toDate.ValueChanged += delegate { FilterUploads(true); };
+        dateOrder.SelectedIndexChanged += delegate { FilterUploads(true); };
+        reset.Click += delegate { fromDate.Checked = toDate.Checked = false; FilterUploads(true); };
+        stopDates.Click += delegate { stopDates.Visible = false; if (dateRequest != null) dateRequest.Cancel(); };
         selectUploads.Enabled = false;
         uploads.Columns.Add("Title", 375);
         uploads.Columns.Add("Type", 100);
-        uploads.Columns.Add("Duration", 90);
-        uploads.Columns.Add("Uploaded", 126);
-        view.Controls.Add(WrapList(uploads), 0, 3);
+        uploads.Columns.Add("Duration", 0);
+        uploads.Columns.Add("Uploaded", 145);
+        uploads.Resize += delegate { FitUploadColumns(); };
+        view.Controls.Add(WrapList(uploads), 0, 4);
 
         var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, BackColor = Color.FromArgb(235, 241, 248) };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -1061,7 +1138,7 @@ internal sealed class SnatchrWindow : Form
             StyleButton(button, button == queueUploads ? Color.White : Color.FromArgb(0, 97, 175),
                 button == queueUploads ? ForeColor : Color.White);
         }
-        view.Controls.Add(footer, 0, 4);
+        view.Controls.Add(footer, 0, 5);
 
         scanUploads.Click += async delegate { await ScanUploadsAsync(); };
         profile.KeyDown += async delegate(object sender, KeyEventArgs e)
@@ -1086,8 +1163,8 @@ internal sealed class SnatchrWindow : Form
             else checkedUploads.Remove(e.Item);
             UpdateUploadSelection();
         };
-        queueUploads.Click += async delegate { await SubmitUploadsAsync(false); };
-        downloadUploads.Click += async delegate { await SubmitUploadsAsync(true); };
+        queueUploads.Click += delegate { SubmitUploads(false); };
+        downloadUploads.Click += delegate { SubmitUploads(true); };
         UpdateUploadSelection();
         return view;
     }
@@ -1099,19 +1176,20 @@ internal sealed class SnatchrWindow : Form
         finally { updatingUploadChecks = false; }
     }
 
-    private void ShowUploadPage(bool append = false)
+    private void ShowUploadPage(bool preserveScroll = false)
     {
         updatingUploadChecks = true;
+        int top = preserveScroll && uploads.TopItem != null ? uploads.TopItem.Index : 0;
         uploads.BeginUpdate();
         try
         {
-            if (!append) uploads.Items.Clear();
-            int offset = uploads.Items.Count;
-            var rows = uploadRows.Skip(uploadPage * UploadPageSize + offset).Take(UploadPageSize - offset).ToArray();
+            uploads.Items.Clear();
+            var rows = uploadRows.Skip(uploadPage * UploadPageSize).Take(UploadPageSize).ToArray();
             foreach (var row in rows) row.Checked = checkedUploads.Contains(row);
             if (rows.Length > 0) uploads.Items.AddRange(rows);
         }
         finally { uploads.EndUpdate(); updatingUploadChecks = false; }
+        if (top > 0 && top < uploads.Items.Count) uploads.TopItem = uploads.Items[top];
         UpdateUploadSelection();
     }
 
@@ -1179,7 +1257,7 @@ internal sealed class SnatchrWindow : Form
 
     private async Task ScanUploadsAsync()
     {
-        if (uploadScan != null) { uploadScan.Cancel(); return; }
+        if (uploadScan != null) { uploadScan.Cancel(); if (dateRequest != null) dateRequest.Cancel(); return; }
         string site;
         var target = ReadProfile(profile.Text, out site);
         scanDetails.Visible = false;
@@ -1189,6 +1267,16 @@ internal sealed class SnatchrWindow : Form
             scanStatus.Text = "Enter a YouTube, TikTok, Instagram, or Facebook profile URL.";
             return;
         }
+        if (dateRequest != null) dateRequest.Cancel();
+        var dates = new System.Threading.CancellationTokenSource();
+        dateRequest = dates;
+        var pendingDates = new Queue<ListViewItem>();
+        var workers = new List<Task>();
+        stopDates.Visible = false;
+        hasDuration = false;
+        FitUploadColumns();
+        allUploads.Clear();
+        dateStatus.Text = "";
         bool browserReels = site == "Instagram" || site == "Facebook";
         checkedUploads.Clear();
         uploadRows.Clear();
@@ -1228,10 +1316,28 @@ internal sealed class SnatchrWindow : Form
                     catch (InvalidOperationException) { skipped = true; }
                 }
                 if (rows.Count == 0) return;
-                uploadRows.AddRange(rows);
-                if (uploads.Items.Count < UploadPageSize) ShowUploadPage(true);
-                else UpdateUploadSelection();
-                scanStatus.Text = "Scanning " + site + " · " + uploadRows.Count.ToString("N0") + " found…";
+                allUploads.AddRange(rows);
+                if (!dates.IsCancellationRequested)
+                {
+                    foreach (var row in rows)
+                    {
+                        var media = (Media)row.Tag;
+                        Tuple<DateTime, string> cached;
+                        if (media.Uploaded.HasValue) continue;
+                        if (knownDates.TryGetValue(media.Link, out cached))
+                        {
+                            if (row.SubItems[2].Text == "—") row.SubItems[2].Text = cached.Item2;
+                            SetUploadDate(row, cached.Item1);
+                        }
+                        else pendingDates.Enqueue(row);
+                    }
+                    workers.RemoveAll(task => task.Status == TaskStatus.RanToCompletion);
+                    while (workers.Count < 4 && pendingDates.Count > 0)
+                        workers.Add(LookupDatesAsync(target, pendingDates, dates));
+                    stopDates.Visible = workers.Any(task => !task.IsCompleted);
+                }
+                FilterUploads(false);
+                scanStatus.Text = "Scanning " + site + " · " + allUploads.Count.ToString("N0") + " found…";
             };
             refresh.Tick += delegate { render(64); };
             refresh.Start();
@@ -1241,26 +1347,27 @@ internal sealed class SnatchrWindow : Form
                 {
                     if (line.StartsWith("{", StringComparison.Ordinal)) results.Add(line, request.Token);
                 };
-                if (browserReels) await RunReelsScanAsync(target, site, request.Token, receive);
+                if (browserReels) await RunReelsBrowserAsync(site, new[] { target.AbsoluteUri }, request.Token, receive);
                 else await RunAsync(new[] { "--yes-playlist", "--flat-playlist", "--lazy-playlist",
                     "--dump-json", "--skip-download", "--no-abort-on-error", "--", target.AbsoluteUri },
                     null, request.Token, receive);
                 render(128);
-                scanStatus.Text = uploadRows.Count == 0 ? "No uploads were listed by " + site + "."
+                scanStatus.Text = allUploads.Count == 0 ? "No uploads were listed by " + site + "."
                     : (skipped ? "Partial scan" : browserReels ? "Reels tab reached the bottom" : "Scan complete")
-                        + " · " + uploadRows.Count.ToString("N0") + (browserReels ? " Reels found" : " uploads");
+                        + " · " + allUploads.Count.ToString("N0") + (browserReels ? " Reels found" : " uploads");
             }
             catch (OperationCanceledException)
             {
+                dates.Cancel();
                 render(128);
-                if (!IsDisposed) scanStatus.Text = "Scan stopped · " + uploadRows.Count.ToString("N0") + " found";
+                if (!IsDisposed) scanStatus.Text = "Scan stopped · " + allUploads.Count.ToString("N0") + " found";
             }
             catch (Exception e)
             {
                 if (IsDisposed || quitting) return;
                 render(128);
-                scanStatus.Text = uploadRows.Count > 0
-                    ? "Partial scan · " + uploadRows.Count.ToString("N0") + " uploads"
+                scanStatus.Text = allUploads.Count > 0
+                    ? "Partial scan · " + allUploads.Count.ToString("N0") + " uploads"
                     : site + " scan failed.";
                 scanError = e.Message;
                 scanDetails.Visible = true;
@@ -1277,35 +1384,174 @@ internal sealed class SnatchrWindow : Form
                 }
             }
         }
+        try { await Task.WhenAll(workers); }
+        finally
+        {
+            if (dateRequest == dates)
+            {
+                dateRequest = null;
+                if (!IsDisposed) stopDates.Visible = false;
+            }
+            dates.Dispose();
+        }
     }
 
-    private static Task<string> RunReelsScanAsync(Uri target, string site, System.Threading.CancellationToken cancellation, Action<string> receive)
+    private void FitUploadColumns()
     {
-        return RunReelsBrowserAsync(site, new[] { target.AbsoluteUri }, cancellation, receive);
+        int duration = hasDuration ? (int)(Font.Height * 5.5) : 0;
+        uploads.Columns[2].Width = duration;
+        uploads.Columns[0].Width = Math.Max(140, uploads.ClientSize.Width - uploads.Columns[1].Width
+            - uploads.Columns[3].Width - duration - SystemInformation.VerticalScrollBarWidth - 4);
+    }
+
+    private static DateTimePicker DateFilter(string label)
+    {
+        return new DateTimePicker { AccessibleName = label, Format = DateTimePickerFormat.Custom,
+            CustomFormat = "MMM dd, yyyy", Width = 156, ShowCheckBox = true, Checked = false };
+    }
+
+    private void FilterUploads(bool resetPage)
+    {
+        bool durationVisible = allUploads.Any(row => row.SubItems[2].Text != "—");
+        if (durationVisible != hasDuration)
+        {
+            hasDuration = durationVisible;
+            FitUploadColumns();
+        }
+        var start = fromDate.Checked ? fromDate.Value.Date : DateTime.MinValue;
+        var end = toDate.Checked ? toDate.Value.Date : DateTime.MaxValue;
+        bool filter = fromDate.Checked || toDate.Checked;
+        IEnumerable<ListViewItem> rows = allUploads;
+        Func<ListViewItem, DateTime?> date = row => ((Media)row.Tag).Uploaded;
+        if (filter) rows = rows.Where(row => date(row) >= start && date(row) <= end);
+        if (dateOrder.SelectedIndex == 0) rows = rows.OrderByDescending(date);
+        if (dateOrder.SelectedIndex == 1) rows = rows.OrderBy(row => date(row) ?? DateTime.MaxValue);
+        uploadRows.Clear();
+        uploadRows.AddRange(rows);
+        checkedUploads.IntersectWith(uploadRows);
+        uploadPage = resetPage ? 0 : Math.Min(uploadPage, Math.Max(0, (uploadRows.Count - 1) / UploadPageSize));
+        int unknown = allUploads.Count(row => !date(row).HasValue);
+        dateStatus.Text = start > end ? "Invalid date range" : uploadRows.Count + " shown" +
+            (unknown == 0 ? "" : " · " + unknown + (filter ? " undated hidden" : " undated"));
+        ShowUploadPage(!resetPage);
+    }
+
+    private void SetUploadDate(ListViewItem row, DateTime date)
+    {
+        var item = (Media)row.Tag;
+        item.Uploaded = date;
+        knownDates[item.Link] = Tuple.Create(date, row.SubItems[2].Text);
+        row.SubItems[3].Text = date.ToString("MMM d, yyyy", CultureInfo.CurrentCulture);
+    }
+
+    // Workers share a queue on the UI thread. Only the external lookups overlap.
+    private async Task LookupDatesAsync(Uri profileUrl, Queue<ListViewItem> pendingDates,
+        System.Threading.CancellationTokenSource request)
+    {
+        while (pendingDates.Count > 0 && !request.IsCancellationRequested)
+        {
+            var row = pendingDates.Dequeue();
+            var item = (Media)row.Tag;
+            var link = new Uri(item.Link);
+            if (!new[] { "youtube.com", "facebook.com", "instagram.com", "tiktok.com" }
+                .Any(domain => IsSite(profileUrl, domain) && IsSite(link, domain))) continue;
+            row.SubItems[3].Text = "Looking up…";
+            string value = "";
+            try
+            {
+                value = await RunAsync(new[] { "--skip-download", "--print", "%(upload_date)s|%(duration)s",
+                    "--socket-timeout", "8", "--retries", "0", "--extractor-retries", "0",
+                    "--", item.Link }, null, request.Token);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { row.ToolTipText = item.Title + " · " + ex.Message; }
+            if (IsDisposed || quitting || dateRequest != request) return;
+            if (request.IsCancellationRequested) { row.SubItems[3].Text = "—"; return; }
+            var parts = value.Trim().Split('|');
+            double seconds;
+            if (parts.Length == 2 && Double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out seconds)
+                && seconds > 0 && seconds < TimeSpan.MaxValue.TotalSeconds)
+            {
+                row.SubItems[2].Text = TimeSpan.FromSeconds(seconds).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss");
+                if (!hasDuration) { hasDuration = true; FitUploadColumns(); }
+            }
+            DateTime date;
+            if (DateTime.TryParseExact(parts[0], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
+            {
+                SetUploadDate(row, date);
+                FilterUploads(false);
+            }
+            else row.SubItems[3].Text = "Unavailable";
+        }
+        if (dateRequest == request && uploadScan != null && !IsDisposed && pendingDates.Count == 0
+            && !allUploads.Any(r => r.SubItems[3].Text == "Looking up…")) stopDates.Visible = false;
     }
 
     private void ShowSessionSettings()
     {
         using (var dialog = new Form
         {
-            Text = "Snatchr Settings", ClientSize = new Size(440, 155), AutoScaleMode = AutoScaleMode.Font,
+            Text = "Snatchr Settings", ClientSize = new Size(480, 170), BackColor = BackColor, AutoScaleMode = AutoScaleMode.Font,
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
             ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, Font = Font
         })
         using (var refreshTimer = new Timer { Interval = 45000 })
         using (var closed = new System.Threading.CancellationTokenSource())
         {
-            var content = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 3, RowCount = 4 };
+            var content = new TableLayoutPanel { AutoScroll = true, Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 3, RowCount = 5 };
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            for (int row = 0; row < 4; row++) content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            for (int row = 0; row < 5; row++) content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             var heading = new Label { Text = "Browser sign-ins", AutoSize = true, Margin = new Padding(3, 3, 3, 9) };
             var status = new Label { AutoSize = true, MaximumSize = new Size(400, 0), Margin = new Padding(3, 8, 3, 0) };
             content.Controls.Add(heading, 0, 0);
             content.SetColumnSpan(heading, 3);
             content.Controls.Add(status, 0, 3);
             content.SetColumnSpan(status, 3);
+            content.RowStyles[4].SizeType = SizeType.Absolute;
+            content.RowStyles[4].Height = 54;
+            var rowPanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+            rowPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            rowPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            rowPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var counter = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = Color.White };
+            counter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
+            counter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
+            counter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
+            var less = new SoftButton { Text = "−", AccessibleName = "Decrease downloads", Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var more = new SoftButton { Text = "+", AccessibleName = "Increase downloads", Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var number = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Margin = Padding.Empty, AccessibleName = "Download limit" };
+            var apply = new SoftButton { Text = "Apply", Size = new Size(84, 36), Anchor = AnchorStyles.Left };
+            StyleButton(apply, Color.FromArgb(0, 97, 175), Color.White);
+            foreach (var button in new[] { less, more }) StyleButton(button, Color.FromArgb(233, 242, 253), Color.FromArgb(0, 97, 175));
+            int limit = maxDownloads;
+            Action<int> setLimit = value =>
+            {
+                limit = Math.Max(5, Math.Min(10, value));
+                number.Text = limit.ToString();
+                less.Enabled = limit > 5;
+                more.Enabled = limit < 10;
+            };
+            less.Click += delegate { setLimit(limit - 1); };
+            more.Click += delegate { setLimit(limit + 1); };
+            setLimit(limit);
+            counter.Controls.Add(less, 0, 0);
+            counter.Controls.Add(number, 1, 0);
+            counter.Controls.Add(more, 2, 0);
+            var frame = new RoundedFrame(counter, 10) { Size = new Size(126, 38), Padding = new Padding(3), Anchor = AnchorStyles.Left };
+            rowPanel.Controls.Add(new Label { Text = "Concurrent downloads (5 to 10)", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
+            rowPanel.Controls.Add(frame, 1, 0);
+            rowPanel.Controls.Add(apply, 2, 0);
+            content.Controls.Add(rowPanel, 0, 4);
+            content.SetColumnSpan(rowPanel, 3);
+            apply.Click += delegate
+            {
+                maxDownloads = limit;
+                SaveSettings();
+                StartAvailable();
+                dialog.Close();
+            };
             dialog.Controls.Add(content);
             var states = new Dictionary<string, Label>();
             var buttons = new Dictionary<string, Button>();
@@ -1432,135 +1678,6 @@ internal sealed class SnatchrWindow : Form
         }
     }
 
-    private Control CreateCommentsView()
-    {
-        var view = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 12, 22, 16), ColumnCount = 1, RowCount = 3 };
-        view.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        view.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        view.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var import = new SoftButton { Text = "Open comments JSON", AutoSize = true };
-        StyleButton(import, Color.FromArgb(0, 97, 175), Color.White);
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
-        actions.Controls.Add(import);
-        view.Controls.Add(actions, 0, 0);
-        var results = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true };
-        results.Columns.Add("Author", 140);
-        results.Columns.Add("Comment", 425);
-        results.Columns.Add("Reactions", 90);
-        view.Controls.Add(WrapList(results), 0, 1);
-        var status = new Label
-        {
-            Text = "Export opened comments with the Snatchr Chrome extension, then open the JSON file here.",
-            Dock = DockStyle.Fill, AutoSize = true, MaximumSize = new Size(740, 0)
-        };
-        view.Controls.Add(status, 0, 2);
-        Action<FacebookComments> showResults = data =>
-        {
-            results.BeginUpdate();
-            try
-            {
-                results.Items.Clear();
-                foreach (var post in data.posts)
-                foreach (var comment in post.comments ?? new FacebookComment[0])
-                {
-                    var pending = new Stack<KeyValuePair<FacebookComment, int>>();
-                    pending.Push(new KeyValuePair<FacebookComment, int>(comment, 0));
-                    while (pending.Count > 0)
-                    {
-                        var item = pending.Pop();
-                        string indent = item.Value == 0 ? "" : new string(' ', item.Value * 4) + "↳ ";
-                        results.Items.Add(FacebookCommentRow(item.Key, indent));
-                        var replies = item.Key.replies ?? new FacebookComment[0];
-                        for (int i = replies.Length - 1; i >= 0; i--)
-                            pending.Push(new KeyValuePair<FacebookComment, int>(replies[i], item.Value + 1));
-                    }
-                }
-            }
-            finally { results.EndUpdate(); }
-            var issues = data.posts.SelectMany(post => (post.partial_errors ?? new string[0])
-                .Concat(String.IsNullOrWhiteSpace(post.error) ? new string[0] : new[] { post.error })).ToArray();
-            int comments = data.posts.Sum(post => (post.comments ?? new FacebookComment[0]).Length);
-            string count = comments + " comments and " + (results.Items.Count - comments) + " replies loaded.";
-            if (data.fetch_retries.HasValue) count += " Retries: " + data.fetch_retries.Value + ".";
-            status.Text = !String.IsNullOrWhiteSpace(data.fetch_notice) ? count + "\n" + data.fetch_notice
-                : issues.Length == 0 ? count
-                : count + " Reported issues (" + issues.Length + ")\n" + issues[0];
-        };
-        import.Click += async delegate
-        {
-            using (var dialog = new OpenFileDialog { Filter = "Comments (*.json)|*.json" })
-            {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                import.Enabled = false;
-                try
-                {
-                    var data = await Task.Run(() => ReadFacebookComments(dialog.FileName));
-                    if (!view.IsDisposed) showResults(data);
-                }
-                catch (Exception ex)
-                {
-                    if (!view.IsDisposed) status.Text = "Could not open comments. " + ex.Message;
-                }
-                finally
-                {
-                    if (!view.IsDisposed) import.Enabled = true;
-                }
-            }
-        };
-        return view;
-    }
-
-    private sealed class FacebookComments
-    {
-        public FacebookCommentPost[] posts { get; set; }
-        public int? fetch_retries { get; set; }
-        public string fetch_notice { get; set; }
-    }
-
-    private sealed class FacebookCommentPost
-    {
-        public FacebookComment[] comments { get; set; }
-        public string error { get; set; }
-        public string[] partial_errors { get; set; }
-    }
-
-    private sealed class FacebookComment
-    {
-        public string comment_id { get; set; }
-        public string author { get; set; }
-        public string text { get; set; }
-        public int reaction_count { get; set; }
-        public FacebookComment[] replies { get; set; }
-    }
-
-    private static FacebookComments ReadFacebookComments(string path)
-    {
-        const int maxBytes = 32 * 1024 * 1024;
-        using (var file = File.OpenRead(path))
-        using (var reader = new StreamReader(file))
-        {
-            if (file.Length > maxBytes) throw new InvalidDataException("The result exceeds 32 MB.");
-            var serializer = new JavaScriptSerializer { MaxJsonLength = maxBytes };
-            var data = serializer.Deserialize<FacebookComments>(reader.ReadToEnd());
-            if (data == null || data.posts == null || data.posts.Any(post => post == null))
-                throw new InvalidDataException("Expected a comments export with a posts array.");
-            var comments = new Stack<FacebookComment>(data.posts.SelectMany(post => post.comments ?? new FacebookComment[0]));
-            while (comments.Count > 0)
-            {
-                var comment = comments.Pop();
-                if (comment == null) throw new InvalidDataException("The export contains an empty comment entry.");
-                foreach (var reply in comment.replies ?? new FacebookComment[0]) comments.Push(reply);
-            }
-            return data;
-        }
-    }
-
-    private static ListViewItem FacebookCommentRow(FacebookComment item, string indent)
-    {
-        return new ListViewItem(new[] { indent + (item.author ?? ""), item.text ?? "",
-            item.reaction_count.ToString(CultureInfo.InvariantCulture) });
-    }
-
     private static Task<string> RunReelsBrowserAsync(string site, string[] command, System.Threading.CancellationToken cancellation, Action<string> receive)
     {
         string deno = Path.Combine(Tools, "deno.exe");
@@ -1610,11 +1727,11 @@ internal sealed class SnatchrWindow : Form
             ? uploaded.ToString("MMM d, yyyy", CultureInfo.CurrentCulture) : "—";
         return new ListViewItem(new[] { title, kind, duration, date })
         {
-            Tag = new Media { Title = title, Link = link.AbsoluteUri }, ToolTipText = title
+            Tag = new Media { Title = title, Link = link.AbsoluteUri, Uploaded = uploaded == DateTime.MinValue ? (DateTime?)null : uploaded }, ToolTipText = title
         };
     }
 
-    private async Task SubmitUploadsAsync(bool startNow)
+    private void SubmitUploads(bool startNow)
     {
         var selected = uploadRows.Where(checkedUploads.Contains).ToArray();
         if (selected.Length == 0) return;
@@ -1631,7 +1748,7 @@ internal sealed class SnatchrWindow : Form
         UpdateJobs();
         if (uploadScan == null)
             scanStatus.Text = selected.Length.ToString("N0") + (startNow ? " scheduled for download" : " added to queue");
-        if (startNow) await RunDownloadsAsync();
+        if (startNow) StartAvailable();
     }
 
     private string PrepareDestination()
@@ -1645,15 +1762,18 @@ internal sealed class SnatchrWindow : Form
 
     private void EnqueueDownload(Media item, Choice choice, string destination, bool startNow)
     {
-        var row = new ListViewItem(new[] { item.Title, choice.ToString(), startNow ? "Up next" : "Waiting" });
+        var row = new ListViewItem(new[] { item.Title, choice.ToString(), startNow ? "Up next" : "Waiting", "", "", "" });
         var job = new Download { Media = item, Choice = choice, Folder = destination, Row = row };
         row.Tag = job;
+        row.ToolTipText = item.Title;
+        row.UseItemStyleForSubItems = false;
+        row.SubItems[5].ForeColor = Color.FromArgb(0, 97, 175);
         list.Items.Add(row);
         if (startNow) next.Enqueue(job);
         else pending.Enqueue(job);
     }
 
-    private async Task SubmitAsync(bool startNow)
+    private void Submit(bool startNow)
     {
         if (selectedChoice == null || media == null) return;
         string destination;
@@ -1666,11 +1786,11 @@ internal sealed class SnatchrWindow : Form
         url.Clear();
         url.Focus();
         UpdateJobs();
-        SetStatus(startNow ? (downloading ? "Scheduled after the active download." : "Download started.") : "Added to the queue.", false);
-        if (startNow) await RunDownloadsAsync();
+        SetStatus(startNow ? "Download scheduled." : "Added to the queue.", false);
+        if (startNow) StartAvailable();
     }
 
-    private async Task DownloadAllAsync()
+    private void DownloadAll()
     {
         while (pending.Count > 0)
         {
@@ -1679,61 +1799,81 @@ internal sealed class SnatchrWindow : Form
             scheduled.Enqueue(job);
         }
         UpdateJobs();
-        await RunDownloadsAsync();
+        StartAvailable();
     }
 
-    private async Task RunDownloadsAsync()
+    // All queue and row mutations run on the window thread.
+    private Download TakeReady(Queue<Download> queue)
     {
-        if (downloading) return;
-        downloading = true;
+        for (int i = queue.Count; i > 0; i--)
+        {
+            var job = queue.Dequeue();
+            if (!running.Any(other => other.Media.Link == job.Media.Link &&
+                String.Equals(other.Folder, job.Folder, StringComparison.OrdinalIgnoreCase))) return job;
+            queue.Enqueue(job);
+        }
+        return null;
+    }
+
+    private void StartAvailable()
+    {
+        while (running.Count < maxDownloads)
+        {
+            var job = TakeReady(next) ?? TakeReady(scheduled);
+            if (job == null) break;
+            running.Add(job);
+            job.Cancel = new System.Threading.CancellationTokenSource();
+            job.Row.Remove();
+            job.Row.SubItems[2].Text = "Preparing…";
+            job.Row.SubItems[5].Text = "Cancel";
+            downloads.Items.Insert(0, job.Row);
+            RunDownload(job);
+        }
+        UpdateJobs();
+    }
+
+    private async void RunDownload(Download job)
+    {
+        var request = job.Cancel;
+        var fields = job.Row.SubItems;
         try
         {
-            while (next.Count > 0 || scheduled.Count > 0)
+            await Task.Yield();
+            await RunAsync(DownloadArguments(job), new Progress<string>(line =>
             {
-                var job = next.Count > 0 ? next.Dequeue() : scheduled.Dequeue();
-                job.Row.Remove();
-                job.Row.SubItems[2].Text = "Preparing…";
-                activeDownload = job;
-                activeCancellation = new System.Threading.CancellationTokenSource();
-                downloads.Items.Add(job.Row);
-                UpdateDownloadActions();
-                job.Row.EnsureVisible();
-                UpdateJobs();
-                try
-                {
-                    await RunAsync(DownloadArguments(job), new Progress<string>(line =>
-                    {
-                        if (activeDownload == job && !activeCancellation.IsCancellationRequested && line.StartsWith("PROGRESS:"))
-                            job.Row.SubItems[2].Text = line.Substring(9).Trim();
-                    }), activeCancellation.Token);
-                    job.Completed = true;
-                    job.Row.SubItems[2].Text = "Complete";
-                }
-                catch (OperationCanceledException)
-                {
-                    job.Row.SubItems[2].Text = "Canceled";
-                }
-                catch (Exception e)
-                {
-                    job.Row.SubItems[2].Text = "Failed";
-                    job.Row.ToolTipText = e.Message;
-                }
-                finally
-                {
-                    activeDownload = null;
-                    activeCancellation.Dispose();
-                    activeCancellation = null;
-                    UpdateDownloadActions();
-                }
-            }
+                if (job.Cancel != request || request.IsCancellationRequested || !line.StartsWith("PROGRESS:")) return;
+                var parts = line.Substring(9).Split('|');
+                if (parts.Length != 4) return;
+                for (int i = 0; i < 3; i++) fields[i + 2].Text = parts[i].Trim();
+                Double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out job.Speed);
+                UpdateHeading();
+            }), request.Token);
+            job.Completed = true;
+            clearDone.Enabled = true;
+            fields[2].Text = "Completed";
         }
-        finally { downloading = false; }
+        catch (OperationCanceledException) { fields[2].Text = "Canceled"; }
+        catch (Exception e)
+        {
+            fields[2].Text = "Failed";
+            job.Row.ToolTipText = e.Message;
+        }
+        finally
+        {
+            fields[3].Text = fields[4].Text = "";
+            fields[5].Text = job.Completed ? "Folder" : "Retry";
+            job.Speed = 0;
+            job.Cancel = null;
+            request.Dispose();
+            running.Remove(job);
+            StartAvailable();
+        }
     }
 
     private static IEnumerable<string> DownloadArguments(Download job)
     {
         var args = new List<string> {
-            "--newline", "--progress", "--progress-template", "download:PROGRESS:%(progress._percent_str)s  %(progress._speed_str)s",
+            "--newline", "--progress", "--progress-delta", "0.3", "--color", "never", "--progress-template", "download:PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.speed)s",
             "--windows-filenames", "--no-overwrites", "-P", job.Folder,
             "-o", "%(title).150B [%(id)s]" + (job.Choice.Size == 0 ? "" : job.Choice.Preferred ? " %(resolution)s" : " " + job.Choice.Size.ToString(CultureInfo.InvariantCulture) + "p") + ".%(ext)s"
         };
@@ -1916,6 +2056,6 @@ internal sealed class SnatchrWindow : Form
         public override string ToString() { return label; }
     }
 
-    private sealed class Media { public string Title, Link; }
-    private sealed class Download { public Media Media; public Choice Choice; public string Folder; public ListViewItem Row; public bool Completed; }
+    private sealed class Media { public string Title, Link; public DateTime? Uploaded; }
+    private sealed class Download { public Media Media; public Choice Choice; public string Folder; public ListViewItem Row; public bool Completed; public double Speed; public System.Threading.CancellationTokenSource Cancel; }
 }
