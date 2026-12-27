@@ -12,7 +12,7 @@ Get the installer or portable ZIP from [GitHub Releases](https://github.com/Link
 ## Download media
 
 1. Paste a URL into the field beside the logo. Snatchr starts checking automatically and shows the available MP4 quality buttons and MP3 when available. If detection fails, the message explains the error and offers **Retry**.
-2. Pick a resolution or MP3 and check its estimated size in the preview, when available. Then choose a destination. Snatchr remembers your last folder across launches.
+2. Pick a resolution or MP3 and check its estimated size in the preview, when available. Choose a destination with **Browse**, or type a full folder path and press Enter. Snatchr remembers the saved folder across launches.
 3. Select **Download** to start immediately or take the next available slot. Select **Add to Queue** to hold an item for a later **Download All**. Each item keeps the folder selected when you added it.
 4. **Download All** schedules the waiting items present when you click it. Any items you add to Queue afterward wait for another click. Select one or more Queue rows to reveal the download and remove icons. The download icon runs those items next and the remove icon or Delete key removes them before they start. Jobs move to **Downloads** when they start. Use the Action column to cancel a job, retry a failed or canceled job, or open a completed file’s folder. **Clear completed** removes only successful rows from history and leaves all files on disk.
 5. Close the window to hide it in the tray. Both lists stay visible when you reopen Snatchr and clear on **Exit**. Drag by the title bar or use Minimize.
@@ -23,7 +23,11 @@ The in-memory queue defaults to five concurrent downloads. Choose 5 to 10 in **S
 
 ## Browse Uploads
 
-Switch to **Browse Uploads**, paste a YouTube channel, TikTok profile, or Instagram profile URL, and select **Scan uploads**. Snatchr updates the list in batches. You can stop the scan and keep the results already found. If the scanner fails, **Details** shows the error. During scanning, Snatchr looks up missing upload dates in the background with up to four concurrent requests. Successful lookups are reused until exit. Duration appears only when available from the scan or date lookup. **Stop dates** stops these extra requests. Some sites may withhold dates. Sort by newest, oldest or scan order. Check **From** or **To** to filter by inclusive dates. Filtering excludes undated rows and clears selections outside the range. **Reset dates** restores the full list.
+Downloads use the queue title as the filename, plus the file extension. If a title is already in use in the destination, Snatchr adds a suffix such as `(2)` to both the queue title and filename.
+
+Switch to **Browse Uploads**, paste a YouTube channel, TikTok profile, Instagram profile, or Facebook Page URL, and select **Scan uploads**. Snatchr updates the list in batches. You can stop the scan and keep the results already found. If the scanner fails, **Details** shows the error. Facebook and Instagram reel titles appear when the scan ends. When a distinct title is unavailable, Snatchr uses a label such as `Page Name - #1`, counting backward from the last reel found. You can queue or download reels while dates are still loading.
+
+Snatchr looks up missing upload dates in the background with up to four concurrent requests. Successful lookups are reused until exit. Duration appears only when available from the scan or date lookup. **Stop dates** stops these extra requests. Some sites may withhold dates. Sort by newest, oldest or scan order. Check **From** or **To** to filter by inclusive dates. Filtering excludes undated rows and clears selections outside the range. **Reset dates** restores the full list.
 
 Use **Previous** and **Next** to browse 100 uploads at a time. Selections carry across pages. **Select all** checks the uploads found so far. Pick a format and use **Add to Queue** or **Download Selected**. The 720p and 1080p options are preferences. The downloader chooses the closest available quality if needed. Switch back to **Single Link** to see the queue, view download progress, or change the destination.
 

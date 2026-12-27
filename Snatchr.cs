@@ -7,6 +7,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -33,6 +34,83 @@ internal static class Program
     }
 }
 
+internal static class FolderPicker
+{
+    private const uint PickFolders = 0x20, ForceFileSystem = 0x40, PathMustExist = 0x800;
+    private const uint FileSystemPath = 0x80058000;
+
+    public static string Select(IntPtr owner, string initialPath)
+    {
+        var dialog = (IFileDialog)Activator.CreateInstance(Type.GetTypeFromCLSID(
+            new Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")));
+        try
+        {
+            uint options;
+            dialog.GetOptions(out options);
+            dialog.SetOptions(options | PickFolders | ForceFileSystem | PathMustExist);
+            dialog.SetTitle("Choose download folder");
+            var shellItemId = typeof(IShellItem).GUID;
+            IShellItem initialFolder;
+            if (Directory.Exists(initialPath) &&
+                SHCreateItemFromParsingName(initialPath, IntPtr.Zero, ref shellItemId, out initialFolder) >= 0)
+            {
+                try { dialog.SetFolder(initialFolder); }
+                finally { Marshal.ReleaseComObject(initialFolder); }
+            }
+            int result = dialog.Show(owner);
+            if (result == unchecked((int)0x800704C7)) return null;
+            Marshal.ThrowExceptionForHR(result);
+            IShellItem selected;
+            dialog.GetResult(out selected);
+            try
+            {
+                IntPtr path;
+                selected.GetDisplayName(FileSystemPath, out path);
+                try { return Marshal.PtrToStringUni(path); }
+                finally { Marshal.FreeCoTaskMem(path); }
+            }
+            finally { Marshal.ReleaseComObject(selected); }
+        }
+        finally { Marshal.ReleaseComObject(dialog); }
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHCreateItemFromParsingName(string path, IntPtr bindContext,
+        ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
+
+    [ComImport, Guid("42F85136-DB7E-439C-85F1-E4075D135FC8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileDialog
+    {
+        [PreserveSig] int Show(IntPtr owner);
+        // Unused methods retain their native vtable slots.
+        void SetFileTypes();
+        void SetFileTypeIndex();
+        void GetFileTypeIndex();
+        void Advise();
+        void Unadvise();
+        void SetOptions(uint options);
+        void GetOptions(out uint options);
+        void SetDefaultFolder();
+        void SetFolder(IShellItem folder);
+        void GetFolder();
+        void GetCurrentSelection();
+        void SetFileName();
+        void GetFileName();
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel();
+        void SetFileNameLabel();
+        void GetResult(out IShellItem selection);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem
+    {
+        void BindToHandler();
+        void GetParent();
+        void GetDisplayName(uint format, out IntPtr name);
+    }
+}
+
 internal sealed class SnatchrWindow : Form
 {
     private static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
@@ -42,6 +120,8 @@ internal sealed class SnatchrWindow : Form
 
     private readonly TextBox url = new TextBox { Dock = DockStyle.Fill };
     private readonly TextBox folder = new TextBox { Dock = DockStyle.Fill };
+    private readonly Timer saveFolderDelay = new Timer { Interval = 600 };
+    private bool finalizingReelTitles;
     private readonly FlowLayoutPanel quality = new FlowLayoutPanel
     {
         Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true,
@@ -338,16 +418,20 @@ internal sealed class SnatchrWindow : Form
         };
         browse.Click += delegate
         {
-            using (var picker = new FolderBrowserDialog { SelectedPath = folder.Text })
-                if (picker.ShowDialog(this) == DialogResult.OK) { folder.Text = picker.SelectedPath; CommitFolder(); }
+            try
+            {
+                string selected = FolderPicker.Select(Handle, Directory.Exists(folder.Text.Trim()) ? folder.Text.Trim() : savedFolder);
+                if (selected != null) SaveSelectedFolder(selected);
+            }
+            catch (Exception e) { status.Text = "Could not open the folder picker. " + e.Message; }
         };
-        folder.Validated += delegate { CommitFolder(); };
-        folder.KeyDown += delegate(object sender, KeyEventArgs e)
+        folder.TextChanged += delegate { saveFolderDelay.Stop(); saveFolderDelay.Start(); };
+        saveFolderDelay.Tick += delegate
         {
-            if (e.KeyCode != Keys.Enter) return;
-            e.SuppressKeyPress = true;
-            CommitFolder();
+            saveFolderDelay.Stop();
+            if (Directory.Exists(folder.Text.Trim())) CommitFolder();
         };
+        folder.Leave += delegate { CommitFolder(); };
         FormClosing += delegate(object sender, FormClosingEventArgs e)
         {
             if (e.CloseReason != CloseReason.UserClosing || quitting) return;
@@ -357,6 +441,7 @@ internal sealed class SnatchrWindow : Form
         };
         FormClosed += delegate
         {
+            saveFolderDelay.Dispose();
             if (dateRequest != null) dateRequest.Cancel();
             detectDelay.Dispose();
             if (detection != null) detection.Cancel();
@@ -691,23 +776,59 @@ internal sealed class SnatchrWindow : Form
         Close();
     }
 
-    private void CommitFolder()
+    protected override bool ProcessDialogKey(Keys keyData)
     {
-        if (String.IsNullOrWhiteSpace(folder.Text)) return;
-        try
-        {
-            string path = Path.GetFullPath(folder.Text.Trim());
-            if (path == savedFolder) return;
-            savedFolder = path;
-            SaveSettings();
-        }
-        catch (Exception e) { status.Text = e.Message; }
+        if (keyData != Keys.Enter || !folder.Focused) return base.ProcessDialogKey(keyData);
+        CommitFolder(true);
+        return true;
     }
 
-    private void SaveSettings()
+    private void SaveSelectedFolder(string selected)
     {
-        try { File.WriteAllLines(Settings, new[] { startup.Checked ? "true" : "false", savedFolder, maxDownloads.ToString(CultureInfo.InvariantCulture) }); }
-        catch (Exception e) { status.Text = "Could not save settings. " + e.Message; }
+        folder.Text = selected;
+        CommitFolder(true);
+    }
+
+    private static string DownloadFolderPath(string text)
+    {
+        string value = Environment.ExpandEnvironmentVariables(text.Trim().Trim('"'));
+        if (!Regex.IsMatch(value, @"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)"))
+            throw new ArgumentException("Enter a full download folder path.");
+        string path = Path.GetFullPath(value);
+        string root = Path.GetPathRoot(path);
+        return path.Length > root.Length ? path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) : path;
+    }
+
+    private void CommitFolder(bool confirm = false)
+    {
+        saveFolderDelay.Stop();
+        try
+        {
+            string path = DownloadFolderPath(folder.Text);
+            if (path != savedFolder || confirm)
+            {
+                string previous = savedFolder;
+                savedFolder = path;
+                if (!SaveSettings()) { savedFolder = previous; return; }
+            }
+            if (confirm)
+            {
+                folder.Text = path;
+                saveFolderDelay.Stop();
+                status.Text = "Download folder saved.";
+            }
+        }
+        catch (Exception e) { if (confirm) status.Text = e.Message; }
+    }
+
+    private bool SaveSettings()
+    {
+        try
+        {
+            File.WriteAllLines(Settings, new[] { startup.Checked ? "true" : "false", savedFolder, maxDownloads.ToString(CultureInfo.InvariantCulture) });
+            return true;
+        }
+        catch (Exception e) { status.Text = "Could not save settings. " + e.Message; return false; }
     }
 
     private void RegisterStartup()
@@ -1205,7 +1326,7 @@ internal sealed class SnatchrWindow : Form
         nextUploads.Enabled = uploadPage + 1 < pages;
         uploadPageLabel.Text = pages == 0 ? "" : "Page " + (uploadPage + 1) + " of " + pages;
         selectionCount.Text = count.ToString("N0") + " selected";
-        queueUploads.Enabled = downloadUploads.Enabled = count > 0;
+        queueUploads.Enabled = downloadUploads.Enabled = count > 0 && !finalizingReelTitles;
     }
 
     private static bool IsSite(Uri url, string domain)
@@ -1278,6 +1399,7 @@ internal sealed class SnatchrWindow : Form
         allUploads.Clear();
         dateStatus.Text = "";
         bool browserReels = site == "Instagram" || site == "Facebook";
+        finalizingReelTitles = browserReels;
         checkedUploads.Clear();
         uploadRows.Clear();
         uploadPage = 0;
@@ -1310,7 +1432,11 @@ internal sealed class SnatchrWindow : Form
                             continue;
                         }
                         var row = CreateUploadRow(item, target, site, seen);
-                        if (row != null) rows.Add(row);
+                        if (row != null)
+                        {
+                            if (browserReels) row.Text = row.ToolTipText = "";
+                            rows.Add(row);
+                        }
                     }
                     catch (ArgumentException) { skipped = true; }
                     catch (InvalidOperationException) { skipped = true; }
@@ -1364,17 +1490,29 @@ internal sealed class SnatchrWindow : Form
             }
             catch (Exception e)
             {
-                if (IsDisposed || quitting) return;
-                render(128);
-                scanStatus.Text = allUploads.Count > 0
-                    ? "Partial scan · " + allUploads.Count.ToString("N0") + " uploads"
-                    : site + " scan failed.";
-                scanError = e.Message;
-                scanDetails.Visible = true;
+                if (!IsDisposed && !quitting)
+                {
+                    render(128);
+                    scanStatus.Text = allUploads.Count > 0
+                        ? "Partial scan · " + allUploads.Count.ToString("N0") + " uploads"
+                        : site + " scan failed.";
+                    scanError = e.Message;
+                    scanDetails.Visible = true;
+                }
+            }
+            refresh.Stop();
+            try
+            {
+                if (browserReels && !IsDisposed && !quitting)
+                {
+                    FinalizeReelTitles(allUploads);
+                    FilterUploads(false);
+                }
             }
             finally
             {
                 uploadScan = null;
+                finalizingReelTitles = false;
                 request.Dispose();
                 if (!IsDisposed)
                 {
@@ -1713,7 +1851,10 @@ internal sealed class SnatchrWindow : Form
         if (Uri.Compare(link, target, UriComponents.PathAndQuery, UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) == 0
             || !seen.Add(String.IsNullOrEmpty(id) ? link.AbsoluteUri : id)) return null;
         string title = Read(item, "title");
-        if (String.IsNullOrWhiteSpace(title)) title = id.Length > 0 ? id : link.AbsoluteUri;
+        string pageName = Read(item, "page_name");
+        if (String.IsNullOrWhiteSpace(title))
+            title = String.IsNullOrWhiteSpace(pageName) ? (id.Length > 0 ? id : link.AbsoluteUri) : "";
+        if (title.Length > 0) title = UploadFileTitle(title);
         string state = Read(item, "live_status");
         string kind = state == "was_live" || state == "post_live" ? "Live replay"
             : state == "is_live" ? "Live" : state == "is_upcoming" ? "Upcoming"
@@ -1727,21 +1868,65 @@ internal sealed class SnatchrWindow : Form
             ? uploaded.ToString("MMM d, yyyy", CultureInfo.CurrentCulture) : "—";
         return new ListViewItem(new[] { title, kind, duration, date })
         {
-            Tag = new Media { Title = title, Link = link.AbsoluteUri, Uploaded = uploaded == DateTime.MinValue ? (DateTime?)null : uploaded }, ToolTipText = title
+            Tag = new Media { Title = title, Link = link.AbsoluteUri,
+                ReelPage = String.IsNullOrWhiteSpace(pageName) ? null : UploadFileTitle(pageName),
+                Uploaded = uploaded == DateTime.MinValue ? (DateTime?)null : uploaded }, ToolTipText = title
         };
+    }
+
+    private static void FinalizeReelTitles(IEnumerable<ListViewItem> scanOrder)
+    {
+        var oldestFirst = scanOrder.Reverse().ToArray();
+        var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < oldestFirst.Length; i++)
+        {
+            var row = oldestFirst[i];
+            var reel = (Media)row.Tag;
+            string fallback = (reel.ReelPage ?? "Reel") + " - #" + (i + 1).ToString(CultureInfo.InvariantCulture);
+            string title = reel.Title;
+            if (String.IsNullOrEmpty(title) || !titles.Add(title))
+            {
+                title = fallback;
+                for (int suffix = 2; !titles.Add(title); suffix++)
+                    title = fallback + " (" + suffix.ToString(CultureInfo.InvariantCulture) + ")";
+            }
+            row.Text = row.ToolTipText = reel.Title = title;
+        }
+    }
+
+    private static string UploadFileTitle(string title)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        string safe = new string(title.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+        if (safe.Length > 180) safe = safe.Substring(0, Char.IsHighSurrogate(safe[179]) ? 179 : 180);
+        safe = safe.TrimEnd('.', ' ');
+        if (safe.Length == 0) return "Upload";
+        if (Regex.IsMatch(safe, @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(\.|$)", RegexOptions.IgnoreCase))
+            return "_" + safe;
+        return safe;
     }
 
     private void SubmitUploads(bool startNow)
     {
+        if (finalizingReelTitles) return;
         var selected = uploadRows.Where(checkedUploads.Contains).ToArray();
         if (selected.Length == 0) return;
         string destination;
-        try { destination = PrepareDestination(); }
+        HashSet<string> usedNames;
+        try
+        {
+            destination = PrepareDestination();
+            usedNames = UsedDownloadNames(destination);
+        }
         catch (Exception e) { scanStatus.Text = e.Message; return; }
         int size = new[] { -1, 1080, 720, 0 }[uploadFormat.SelectedIndex];
         string label = uploadFormat.Text;
         var choice = new Choice(size, label, label, 0, true);
-        foreach (var row in selected) EnqueueDownload((Media)row.Tag, choice, destination, startNow);
+        foreach (var row in selected)
+        {
+            string title = EnqueueDownload((Media)row.Tag, choice, destination, startNow, usedNames);
+            row.Text = row.ToolTipText = title;
+        }
         checkedUploads.Clear();
         SetVisibleUploadChecks();
         UpdateUploadSelection();
@@ -1754,15 +1939,34 @@ internal sealed class SnatchrWindow : Form
     private string PrepareDestination()
     {
         if (String.IsNullOrWhiteSpace(folder.Text)) throw new InvalidOperationException("Choose a download folder in Single Link.");
-        string destination = Path.GetFullPath(folder.Text.Trim());
+        string destination = DownloadFolderPath(folder.Text);
         Directory.CreateDirectory(destination);
         CommitFolder();
         return destination;
     }
 
-    private void EnqueueDownload(Media item, Choice choice, string destination, bool startNow)
+    private HashSet<string> UsedDownloadNames(string destination)
     {
-        var row = new ListViewItem(new[] { item.Title, choice.ToString(), startNow ? "Up next" : "Waiting", "", "", "" });
+        var names = new HashSet<string>(Directory.EnumerateFiles(destination).Select(Path.GetFileNameWithoutExtension),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var row in list.Items.Cast<ListViewItem>().Concat(downloads.Items.Cast<ListViewItem>()))
+        {
+            var job = (Download)row.Tag;
+            if (String.Equals(job.Folder, destination, StringComparison.OrdinalIgnoreCase)) names.Add(job.Media.Title);
+        }
+        return names;
+    }
+
+    private string EnqueueDownload(Media source, Choice choice, string destination, bool startNow,
+        HashSet<string> usedNames = null)
+    {
+        var names = usedNames ?? UsedDownloadNames(destination);
+        string baseTitle = UploadFileTitle(source.Title);
+        string title = baseTitle;
+        for (int number = 2; !names.Add(title); number++)
+            title = baseTitle + " (" + number.ToString(CultureInfo.InvariantCulture) + ")";
+        var item = new Media { Title = title, Link = source.Link, Uploaded = source.Uploaded };
+        var row = new ListViewItem(new[] { title, choice.ToString(), startNow ? "Up next" : "Waiting", "", "", "" });
         var job = new Download { Media = item, Choice = choice, Folder = destination, Row = row };
         row.Tag = job;
         row.ToolTipText = item.Title;
@@ -1771,16 +1975,20 @@ internal sealed class SnatchrWindow : Form
         list.Items.Add(row);
         if (startNow) next.Enqueue(job);
         else pending.Enqueue(job);
+        return title;
     }
 
     private void Submit(bool startNow)
     {
         if (selectedChoice == null || media == null) return;
         string destination;
-        try { destination = PrepareDestination(); }
+        try
+        {
+            destination = PrepareDestination();
+            EnqueueDownload(media, selectedChoice, destination, startNow);
+        }
         catch (Exception e) { status.Text = e.Message; return; }
 
-        EnqueueDownload(media, selectedChoice, destination, startNow);
         list.Items[list.Items.Count - 1].EnsureVisible();
 
         url.Clear();
@@ -1872,10 +2080,11 @@ internal sealed class SnatchrWindow : Form
 
     private static IEnumerable<string> DownloadArguments(Download job)
     {
+        string filename = job.Media.Title.Replace("%", "%%");
         var args = new List<string> {
             "--newline", "--progress", "--progress-delta", "0.3", "--color", "never", "--progress-template", "download:PROGRESS:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.speed)s",
             "--windows-filenames", "--no-overwrites", "-P", job.Folder,
-            "-o", "%(title).150B [%(id)s]" + (job.Choice.Size == 0 ? "" : job.Choice.Preferred ? " %(resolution)s" : " " + job.Choice.Size.ToString(CultureInfo.InvariantCulture) + "p") + ".%(ext)s"
+            "-o", filename + ".%(ext)s"
         };
         if (job.Choice.Size == 0)
             args.AddRange(new[] { "-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", "0" });
@@ -2056,6 +2265,6 @@ internal sealed class SnatchrWindow : Form
         public override string ToString() { return label; }
     }
 
-    private sealed class Media { public string Title, Link; public DateTime? Uploaded; }
+    private sealed class Media { public string Title, Link, ReelPage; public DateTime? Uploaded; }
     private sealed class Download { public Media Media; public Choice Choice; public string Folder; public ListViewItem Row; public bool Completed; public double Speed; public System.Threading.CancellationTokenSource Cancel; }
 }

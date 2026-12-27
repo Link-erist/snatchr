@@ -56,6 +56,45 @@ internal sealed partial class SnatchrWindow {
   if(!condition())throw new TimeoutException();
  }
  async Task Tests(){
+  string typedFolder = Path.Combine(Path.GetTempPath(), "Snatchr typed destination");
+  folder.Text = "\"" + typedFolder + "\"";
+  Check(folder.Focus() && ProcessDialogKey(Keys.Enter), "Enter commits a typed folder from the focused field");
+  using (var reloaded = new SnatchrWindow(true))
+   Check(reloaded.folder.Text == typedFolder, "typed folder persists across app launches");
+  string pickedFolder = Path.Combine(Root, "picked");
+  Directory.CreateDirectory(pickedFolder);
+  SaveSelectedFolder(pickedFolder);
+  using (var reloaded = new SnatchrWindow(true))
+   Check(reloaded.folder.Text == pickedFolder, "folder picker selection persists across app launches");
+  var duplicateChoice = new Choice(1080, "1080p", "1080p", 0);
+  File.WriteAllText(Path.Combine(pickedFolder, "Video by same author.mp4"), "existing");
+  for (int i = 2; i <= 4; i++)
+  {
+   string title = EnqueueDownload(new Media { Title = "Video by same author", Link = "https://example.org/" + i },
+    duplicateChoice, pickedFolder, false);
+   var job = pending.Dequeue();
+   Check(title == "Video by same author (" + i + ")" && job.Row.Text == title &&
+    DownloadArguments(job).SkipWhile(arg => arg != "-o").Skip(1).First() == title + ".%(ext)s",
+    "same-author job " + i + " has a unique matching title and filename");
+  }
+  list.Items.Clear();
+  var reelProfile = new Uri("https://www.facebook.com/page/reels/");
+  var seenReels = new HashSet<string>();
+  var reelRows = new[] {"20261201", "", "20261215", ""}.Select((date, index) =>
+   CreateUploadRow(new Dictionary<string, object> {
+    {"id", index.ToString()}, {"url", "https://www.facebook.com/reel/" + index + "/"},
+    {"page_name", "Page"}, {"upload_date", date}
+   }, reelProfile, "Facebook", seenReels)).ToArray();
+  FinalizeReelTitles(reelRows);
+  Check(reelRows.Select(row => row.Text).SequenceEqual(new[] {"Page - #4", "Page - #3", "Page - #2", "Page - #1"}),
+   "reel numbering uses reverse scan order regardless of dates");
+  var reel = CreateUploadRow(new Dictionary<string, object> {
+   {"id", "111"}, {"url", "https://www.facebook.com/reel/111/"}, {"title", "Page: 100% - #1"}
+  }, new Uri("https://www.facebook.com/page/reels/"), "Facebook", new HashSet<string>());
+  var reelDownload = new Download { Media = (Media)reel.Tag, Choice = new Choice(-1, "Best", "Best", 0, true), Folder = "." };
+  Check(reel.Text == "Page_ 100% - #1" &&
+   DownloadArguments(reelDownload).SkipWhile(arg => arg != "-o").Skip(1).First() == "Page_ 100%% - #1.%(ext)s",
+   "Browse Uploads title matches download filename");
   Check(maxDownloads==5,"default limit");
   var choice=new Choice(720,"720p","720p",0);
   for(int i=0;i<13;i++)EnqueueDownload(new Media{Title="Sample "+i,Link="https://example.org/"+i},choice,Root,false);

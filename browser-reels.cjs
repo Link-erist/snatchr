@@ -6,7 +6,7 @@ function status(message) {
     process.stdout.write(JSON.stringify({ status: message }) + '\n');
 }
 
-async function scan(page, platform, seen) {
+async function scan(page, platform, seen, usedTitles) {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
     let idle = 0;
     let previousHeight = 0;
@@ -20,6 +20,7 @@ async function scan(page, platform, seen) {
             const area = facebook ? document.querySelector('main, [role=main]')
                 : document.querySelector('main') || document.body;
             const root = document.scrollingElement;
+            const pageName = area?.querySelector('h1')?.textContent?.trim();
             const reels = [];
             for (const anchor of area?.querySelectorAll('a[href]') || []) {
                 const link = new URL(anchor.href);
@@ -37,11 +38,12 @@ async function scan(page, platform, seen) {
                     if (!match || (match[1] && match[1].toLowerCase() !== name)) continue;
                     code = match[2];
                 }
-                const description = anchor.querySelector('img')?.alt?.trim() || anchor.getAttribute('aria-label')?.trim();
+                const descriptions = [anchor.getAttribute('title'), anchor.getAttribute('aria-label'),
+                    anchor.querySelector('img')?.alt];
                 const stamp = anchor.querySelector('time[datetime]')?.getAttribute('datetime');
                 const upload_date = stamp?.match(/^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T|$)/)?.[1]?.replaceAll('-', '');
                 const duration = anchor.querySelector('video')?.duration;
-                reels.push({ code, description: description?.slice(0, 180), upload_date,
+                reels.push({ code, descriptions, upload_date,
                     duration: Number.isFinite(duration) && duration > 0 ? duration : undefined });
             }
             const tabMatches = pageId
@@ -52,6 +54,7 @@ async function scan(page, platform, seen) {
             return {
                 sameSite: current.hostname === domain || current.hostname === 'www.' + domain,
                 tabMatches,
+                pageName,
                 reels,
                 loginOffered: Boolean(area?.querySelector(facebook ? 'a[href^="/login"]' : 'a[href^="/accounts/login/"]')),
                 signIn: /^\/(?:login|accounts\/login|challenge|checkpoint|two_factor)\b/i.test(currentPath) ||
@@ -68,13 +71,23 @@ async function scan(page, platform, seen) {
         if (!state.tabMatches) throw new Error(`${platform.label} redirected away from the requested Reels tab.`);
 
         const previousCount = seen.size;
-        for (const { code, description, upload_date, duration } of state.reels) {
-            const usableTitle = description && !/^(?:reel(?: tile)?(?: preview)?|video(?: preview)?|play(?: reel| video)?|thumbnail)[.!]?$/i.test(description);
+        const pageName = state.pageName && !/^(?:facebook|instagram|reels?|videos?|posts?)$/i.test(state.pageName)
+            ? state.pageName : platform.name || platform.pageId;
+        const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+        const titleKey = value => normalize(value).toLowerCase();
+        const profileLabels = new Set([pageName, platform.name, platform.pageId].map(titleKey));
+        for (const { code, descriptions, upload_date, duration } of state.reels) {
             if (seen.has(code)) continue;
             seen.add(code);
+            const title = descriptions.map(value => normalize(value).slice(0, 180)).find(value => {
+                const key = titleKey(value);
+                return key && !profileLabels.has(key.replace(/^@/, '')) && !usedTitles.has(key) &&
+                    !/^(?:(?:open|watch|play|view) )?(?:reels?(?: tile)?|videos?|thumbnail)(?: preview)?[.!]?$/i.test(value);
+            });
+            if (title) usedTitles.add(titleKey(title));
             process.stdout.write(JSON.stringify({
                 id: code, upload_date, duration,
-                title: usableTitle ? description : `#${seen.size}`,
+                title, page_name: pageName,
                 url: `https://www.${platform.domain}/reel/${code}/`
             }) + '\n');
         }
@@ -178,8 +191,9 @@ async function run() {
     }
 
     const seen = new Set();
+    const usedTitles = new Set();
     const scanInBackground = () => withBrowser(true, async (context, page) =>
-        await signedIn(context) && await scan(page, platform, seen));
+        await signedIn(context) && await scan(page, platform, seen, usedTitles));
     if (await scanInBackground()) return;
 
     status(`Sign in to ${platform.label} or finish verification in the Chrome window…`);
